@@ -67,7 +67,37 @@ function createConnectionIfValid(fromId, toId) {
   upsert(c);
   state.selectedId = c.id;
   updateDeleteBtn();
+  toast('已连接');
   return true;
+}
+
+/**
+ * Create a note centred on a world-space point, select it and open its editor.
+ * Shared by the Note tool and double-clicking blank canvas with the Select tool.
+ */
+function createNoteAt(wp) {
+  pushUndo();
+  const n = {
+    id: uid(),
+    type: 'note',
+    x: Math.round(wp.x - NOTE_W / 2),
+    y: Math.round(wp.y - NOTE_H / 2),
+    w: NOTE_W,
+    h: NOTE_H,
+    text: '',
+    color: state.noteColor,
+    fontSize: state.noteFontSize,
+    bgOpacity: state.noteBgOpacity,
+    textOpacity: state.noteTextOpacity,
+    rotation: 0,
+    rev: 0,
+  };
+  upsert(n);
+  state.selectedId = n.id;
+  updateDeleteBtn();
+  if (state.tool !== 'select') selectTool('select');
+  openEditor(n, { skipHistory: true });
+  return n;
 }
 
 /**
@@ -148,8 +178,15 @@ export function initInteraction() {
   const stage = document.getElementById('stage');
   const mm = document.getElementById('mm');
 
+  const ctxMenu = document.getElementById('ctx-menu');
+  const hideCtxMenu = () => {
+    if (ctxMenu) ctxMenu.hidden = true;
+  };
+
   canvas.addEventListener('pointerdown', e => {
     if (state.editingId != null) closeEditor(true);
+    if (e.button === 2) return;
+    hideCtxMenu();
     canvas.setPointerCapture(e.pointerId);
     const sp = getPos(e, canvas);
     const wp = screenToWorld(sp.x, sp.y, state.view);
@@ -161,7 +198,6 @@ export function initInteraction() {
       stage.classList.add('panning');
       return;
     }
-    if (e.button === 2) return;
 
     // 1. Rotation handle check on currently selected note/image
     if (state.selectedId && state.elements[state.selectedId]) {
@@ -240,9 +276,11 @@ export function initInteraction() {
       if (isConnectable) {
         state.connectFrom = hit.id;
         state.drag = { mode: 'connect', fromId: hit.id, moved: false, pointerId: e.pointerId };
+        toast('已选起点，点击另一个便签或图片完成连线');
       } else {
         state.connectFrom = null;
         state.drag = { mode: 'pan', sx: sp.x, sy: sp.y, vx: state.view.x, vy: state.view.y, pointerId: e.pointerId };
+        stage.classList.add('panning');
       }
       requestRender();
       return;
@@ -259,27 +297,7 @@ export function initInteraction() {
         state.drag = { mode: 'move', id: hit.id, dx: wp.x - hit.x, dy: wp.y - hit.y, moved: false, pointerId: e.pointerId };
         requestRender();
       } else {
-        pushUndo();
-        const n = {
-          id: uid(),
-          type: 'note',
-          x: Math.round(wp.x - NOTE_W / 2),
-          y: Math.round(wp.y - NOTE_H / 2),
-          w: NOTE_W,
-          h: NOTE_H,
-          text: '',
-          color: state.noteColor,
-          fontSize: state.noteFontSize,
-          bgOpacity: state.noteBgOpacity,
-          textOpacity: state.noteTextOpacity,
-          rotation: 0,
-          rev: 0,
-        };
-        upsert(n);
-        state.selectedId = n.id;
-        updateDeleteBtn();
-        selectTool('select');
-        openEditor(n);
+        createNoteAt(wp);
       }
       return;
     }
@@ -290,6 +308,7 @@ export function initInteraction() {
       state.selectedId = null;
       updateDeleteBtn();
       state.drag = { mode: 'pan', sx: sp.x, sy: sp.y, vx: state.view.x, vy: state.view.y, pointerId: e.pointerId };
+      stage.classList.add('panning');
       requestRender();
       return;
     }
@@ -517,35 +536,86 @@ export function initInteraction() {
       bringToFront(hit.id);
       updateDeleteBtn();
       openEditor(hit);
+    } else if (!hit && state.tool === 'select') {
+      createNoteAt(wp);
     }
   });
 
+  // Right-click opens a small menu instead of silently deleting the element.
   canvas.addEventListener('contextmenu', e => {
     e.preventDefault();
+    hideCtxMenu();
+    if (state.editingId != null) return;
     const sp = getPos(e, canvas);
     const wp = screenToWorld(sp.x, sp.y, state.view);
     const hit = pick(wp);
-    if (hit) {
-      pushUndo();
-      removeEl(hit.id);
-    }
+    if (!hit) return;
+    state.selectedId = hit.id;
+    updateDeleteBtn();
+    requestRender();
+    if (!ctxMenu) return;
+    ctxMenu.hidden = false;
+    const r = ctxMenu.getBoundingClientRect();
+    const menuW = r.width || 128, menuH = r.height || 84;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    ctxMenu.style.left = x + 'px';
+    ctxMenu.style.top = y + 'px';
   });
+
+  if (ctxMenu) {
+    ctxMenu.addEventListener('click', e => {
+      const btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const id = state.selectedId;
+      hideCtxMenu();
+      if (!id || !state.elements[id]) return;
+      if (action === 'duplicate') {
+        duplicateSelected();
+      } else if (action === 'delete') {
+        pushUndo();
+        removeEl(id);
+        toast('已删除');
+      }
+    });
+    window.addEventListener('pointerdown', e => {
+      if (ctxMenu.hidden) return;
+      if (ctxMenu.contains && ctxMenu.contains(e.target)) return;
+      hideCtxMenu();
+    }, true);
+    window.addEventListener('blur', hideCtxMenu);
+    window.addEventListener('resize', hideCtxMenu);
+  }
 
   stage.addEventListener('wheel', e => {
     e.preventDefault();
+    hideCtxMenu();
     const sp = getPos(e, canvas);
+    const unit = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? state.H : 1);
+    const dx = (e.deltaX || 0) * unit;
+    const dy = (e.deltaY || 0) * unit;
 
-    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) >= 40) {
+    if (e.ctrlKey || e.metaKey) {
+      // Ctrl/Cmd + wheel (and trackpad pinch, which browsers report with ctrlKey)
+      // zooms around the pointer, matching standard whiteboard/figure editors.
       const before = screenToWorld(sp.x, sp.y, state.view);
-      const zoomFactor = Math.exp(-e.deltaY * 0.0025);
+      const zoomFactor = Math.exp(-dy * 0.0025);
       const newScale = clamp(state.view.scale * zoomFactor, 0.15, 6);
       state.view.scale = newScale;
       state.view.x = sp.x - before.x * newScale;
       state.view.y = sp.y - before.y * newScale;
       updateZoomLabel();
     } else {
-      state.view.x -= e.deltaX;
-      state.view.y -= e.deltaY;
+      // Plain wheel / two-finger scroll pans the canvas. Shift+wheel scrolls
+      // horizontally when the device reports only deltaY.
+      let panX = dx, panY = dy;
+      if (e.shiftKey && dx === 0) {
+        panX = dy;
+        panY = 0;
+      }
+      state.view.x -= panX;
+      state.view.y -= panY;
     }
     if (state.editingId != null) {
       const n = state.elements[state.editingId];
@@ -578,6 +648,10 @@ export function initInteraction() {
       return;
     }
     if (e.key === 'Escape') {
+      if (ctxMenu && !ctxMenu.hidden) {
+        hideCtxMenu();
+        return;
+      }
       state.connectFrom = null;
       if (state.selectedId) {
         state.selectedId = null;

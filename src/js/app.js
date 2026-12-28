@@ -57,6 +57,10 @@ function load() {
   window.addEventListener('resize', resize);
 
   resize();
+  // Keep the initial view identical to the "100%" reset: world origin centred.
+  state.view.scale = 1;
+  state.view.x = state.W / 2;
+  state.view.y = state.H / 2;
   updateZoomLabel();
   updatePresence();
 

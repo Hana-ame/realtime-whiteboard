@@ -12,6 +12,7 @@
   background:transparent;font-family:inherit;line-height:1.32;
   box-sizing:border-box;box-shadow:0 0 0 2px var(--accent);z-index:5;
 }
+#editor::placeholder{color:rgba(28,31,43,.35);}
 
 .minimap{
   position:absolute;right:16px;bottom:16px;width:212px;height:150px;background:rgba(255,255,255,.92);

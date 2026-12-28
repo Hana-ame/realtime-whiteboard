@@ -30,3 +30,19 @@ input[type=range].fs-slider{width:200px;}
 .zval{width:54px;text-align:center;font-size:12px;color:var(--txt);cursor:pointer;background:none;border:none;}
 .iconbtn{width:34px;height:34px;border-radius:9px;border:none;background:transparent;color:var(--muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}
 .iconbtn:hover:not(:disabled){background:rgba(255,255,255,.07);color:var(--txt);}
+
+.ctx-menu{
+  position:fixed;z-index:60;min-width:124px;padding:5px;
+  background:#fff;border:1px solid #dfe3ec;border-radius:10px;
+  box-shadow:0 10px 30px rgba(20,24,40,.2);
+  display:flex;flex-direction:column;gap:2px;
+}
+.ctx-menu[hidden]{display:none;}
+.ctx-menu button{
+  border:none;background:transparent;text-align:left;padding:7px 10px;
+  border-radius:7px;font-size:13px;color:#1c1f2b;cursor:pointer;
+  font-family:inherit;
+}
+.ctx-menu button:hover{background:#f1f4fb;}
+.ctx-menu button.danger{color:#c93434;}
+.ctx-menu button.danger:hover{background:#fdecec;}

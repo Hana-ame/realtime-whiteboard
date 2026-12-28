@@ -545,7 +545,17 @@ function drawNote(n) {
   ctx.font = `${fs}px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif`;
   ctx.textBaseline = 'top';
   const pad = Math.max(10, fs * 0.6);
-  const lines = wrapText(n.text || '', n.w - pad * 2);
+  const rawText = n.text || '';
+  if (!rawText.trim()) {
+    // Empty notes used to look like blank coloured cards; a quiet placeholder
+    // makes the double-click-to-edit affordance discoverable.
+    ctx.globalAlpha = Math.min(0.45, (n.textOpacity ?? 72) / 160);
+    ctx.fillText('双击输入', n.x + pad, n.y + pad);
+    ctx.restore();
+    ctx.restore();
+    return;
+  }
+  const lines = wrapText(rawText, n.w - pad * 2);
   let yy = n.y + pad;
   for (const ln of lines) {
     if (yy > n.y + n.h - pad) break;

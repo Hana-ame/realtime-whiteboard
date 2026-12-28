@@ -9,6 +9,9 @@ import { broadcastThrottled, clearThrottled } from './network.js';
 import { requestRender } from './renderer.js';
 
 let editor;
+let editOriginalText = '';
+let editHistoryPushed = false;
+let editSkipHistory = false;
 
 export function initEditor() {
   editor = document.getElementById('editor');
@@ -18,14 +21,22 @@ export function initEditor() {
   editor.addEventListener('input', () => {
     if (state.editingId == null) return;
     const n = state.elements[state.editingId];
-    if (n) {
-      n.text = editor.value;
-      broadcastThrottled(n);
-      requestRender();
+    if (!n) return;
+    // Capture history only when the user really changes text. Newly created
+    // notes already pushed a snapshot before insertion (skipHistory=true).
+    if (!editHistoryPushed && !editSkipHistory) {
+      pushUndo();
+      editHistoryPushed = true;
     }
+    n.text = editor.value;
+    broadcastThrottled(n);
+    requestRender();
   });
   editor.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
+      e.preventDefault();
+      closeEditor(true);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       closeEditor(true);
     }
@@ -54,30 +65,48 @@ export function positionEditor(n) {
   editor.style.transform = n.rotation ? `rotate(${n.rotation}rad)` : '';
 }
 
-export function openEditor(n) {
+/**
+ * Open the in-place note editor.
+ * @param {Object} n
+ * @param {{skipHistory?: boolean}} [options] skipHistory=true when the caller
+ *   already pushed an undo snapshot for creating this note.
+ */
+export function openEditor(n, options = {}) {
   if (!editor || !n) return;
   state.editingId = n.id;
-  pushUndo();
+  editOriginalText = n.text || '';
+  editHistoryPushed = false;
+  editSkipHistory = !!options.skipHistory;
   editor.style.display = 'block';
   positionEditor(n);
   editor.style.color = '#1c1f2b';
   editor.value = n.text || '';
   requestRender();
   editor.focus();
-  editor.select();
+  // Put the caret at the end of existing text instead of selecting everything:
+  // double-clicking a note should let you append/refine text, not overwrite it.
+  if (typeof editor.setSelectionRange === 'function') {
+    const end = editor.value.length;
+    editor.setSelectionRange(end, end);
+  }
 }
 
 export function closeEditor(save) {
   if (state.editingId == null) return;
   const id = state.editingId;
   const n = state.elements[id];
+  const nextText = editor ? editor.value : '';
   clearThrottled(id);
   state.editingId = null;
   if (editor) editor.style.display = 'none';
   if (save && n) {
-    n.text = editor ? editor.value : n.text;
-    upsert(n);
-  } else {
-    requestRender();
+    const changed = nextText !== editOriginalText;
+    n.text = nextText;
+    if (changed) upsert(n);
+  } else if (n) {
+    const changed = nextText !== editOriginalText;
+    n.text = editOriginalText;
+    if (changed) upsert(n);
   }
+  requestRender();
 }

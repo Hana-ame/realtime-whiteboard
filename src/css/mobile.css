@@ -31,6 +31,7 @@
     padding: 4px 8px;
     gap: 6px;
   }
+  .ctx-empty-hint { font-size: 10px; }
   .ctx-bar .ctx { gap: 4px; }
   .swatches { gap: 3px; }
   .sw { width: 18px; height: 18px; border-radius: 4px; border-width: 1.5px; }
@@ -97,4 +98,5 @@
   .sw { width: 16px; height: 16px; }
   .swatches { gap: 2px; }
   .hint { display: none; }
+  .ctx-empty-hint { display: none !important; }
 }
