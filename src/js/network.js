@@ -407,9 +407,15 @@ function refreshBoardTabs() {
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
     tab.tabIndex = 0;
-    const snap = readBoard(id);
-    const count = snap ? Object.keys(snap).length : 0;
-    tab.title = (own ? '我的画板' : mine ? '本地画板' : '访客画板') + ' · ' + id + ' · ' + count + ' 个元素';
+    const kind = own ? '我的画板' : mine ? '本地画板' : '访客画板';
+    const setTabTitle = () => {
+      const snap = readBoard(id);
+      const count = snap ? Object.keys(snap).length : 0;
+      tab.title = kind + ' · ' + id + ' · ' + count + ' 个元素';
+    };
+    setTabTitle();
+    // Refresh the element count when hovered so it never stays stale while drawing.
+    tab.addEventListener('mouseenter', setTabTitle);
 
     const dot = document.createElement('span');
     dot.className = 'board-tab-dot';
