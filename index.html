@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>实时协作白板 · Realtime Whiteboard</title>
+<link rel="icon" href="data:," />
+  <script type="module" crossorigin src="./assets/index-72yMHOmO.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-D5xmM5dt.css">
+</head>
+<body>
+<div id="app">
+  <!-- 顶部精简协作栏 -->
+  <div class="topbar">
+    <div class="brand"><span class="dot"></span>协作白板 <small>Realtime Whiteboard</small></div>
+
+    <div class="history-btns">
+      <button class="iconbtn" id="undo-btn" title="撤销 (Ctrl+Z)" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 015.5 5.5v0a5.5 5.5 0 01-5.5 5.5H11"/></svg>
+      </button>
+      <button class="iconbtn" id="redo-btn" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 004 14.5v0A5.5 5.5 0 009.5 20H13"/></svg>
+      </button>
+    </div>
+
+    <!-- 单个地址栏：显示当前画板 UUID，输入/粘贴另一个 UUID 或链接后回车即可切换/访问 -->
+    <div class="board-bar" id="board-bar">
+      <span class="board-dot wait" id="board-status-dot" title="连接状态"></span>
+      <input id="board-address" class="board-address" spellcheck="false" autocomplete="off" autocapitalize="off" list="board-list"
+        placeholder="画板 UUID · 回车切换或访问" aria-label="画板地址 UUID" />
+      <datalist id="board-list"></datalist>
+      <button class="board-icon-btn" id="board-copy-btn" type="button" title="复制画板链接" aria-label="复制画板链接">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+      </button>
+      <button class="board-icon-btn" id="board-new-btn" type="button" title="新建本地画板（新 UUID）" aria-label="新建本地画板">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
+    <div class="presence">
+      <div class="avatars" id="avatars"></div>
+      <span id="online-count">1 人在线</span>
+    </div>
+  </div>
+
+  <!-- UUID 标签页：每个打开的本地画板是一个标签，点击切换，× 关闭（本地副本保留） -->
+  <div class="board-tabs" id="board-tabs" role="tablist" aria-label="画板标签页"></div>
+
+  <!-- 无限画布舞台 -->
+  <div class="stage tool-select" id="stage">
+    <canvas id="board"></canvas>
+    <textarea id="editor" spellcheck="false" placeholder="输入内容…"></textarea>
+
+    <!-- 顶部居中悬浮属性条（无选中/非绘制工具时平滑隐藏，不造成布局跳动） -->
+    <div class="ctx-bar empty" id="ctx-bar">
+      <span class="sel-count" id="sel-count" style="display:none;">已选 2 项</span>
+      <div class="ctx hidden" id="ctx-note">
+        <div class="swatches" id="note-swatches"></div>
+        <div class="ctx-sep"></div>
+        <label class="fs-label">字号 <input type="range" id="note-font-size" min="0" max="100" value="17" class="fs-slider"/><span id="note-font-size-val">16</span></label>
+        <label class="fs-label">背景 <input type="range" id="note-bg-opacity" min="0" max="100" value="88" class="fs-slider"/><span id="note-bg-opacity-val">88</span></label>
+        <label class="fs-label">文字 <input type="range" id="note-text-opacity" min="0" max="100" value="72" class="fs-slider"/><span id="note-text-opacity-val">72</span></label>
+      </div>
+      <div class="ctx hidden" id="ctx-pen">
+        <div class="swatches" id="pen-swatches"></div>
+        <input type="color" id="pen-color" value="#e23b3b" title="自定义颜色"/>
+        <div class="ctx-sep"></div>
+        <label>粗细 <input type="range" id="pen-size" min="1" max="24" value="4"/><span id="pen-size-val">4</span></label>
+      </div>
+      <div class="ctx hidden" id="ctx-connect">
+        <div class="swatches" id="conn-swatches"></div>
+        <input type="color" id="conn-color" value="#9aa0b4" title="连线颜色"/>
+      </div>
+      <div class="ctx-actions">
+        <button class="tool mini" id="dup-btn" title="复制选中 (Ctrl+D)" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+          复制
+        </button>
+        <button class="tool mini danger-btn" id="delete-btn" title="删除选中 (Del)" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
+          删除
+        </button>
+      </div>
+    </div>
+
+    <!-- 底部居中主工具浮岛（FigJam / Excalidraw 风格） -->
+    <div class="tools-dock" id="tools">
+      <button class="tool active" data-tool="select" title="选择 / 框选 (V)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3l7 17 2.5-7L20 10z" stroke-linejoin="round"/></svg>
+        <span class="tlabel">选择</span><kbd>V</kbd>
+      </button>
+      <button class="tool" data-tool="pan" title="抓手平移 (H / 按住空格)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 11V6a2 2 0 00-4 0v5M14 10V4a2 2 0 00-4 0v6M10 10.5V6a2 2 0 00-4 0v8l-1.5-1.5a2 2 0 00-2.8 2.8l4.8 5.2A4 4 0 009.4 22H15a5 5 0 005-5v-5a2 2 0 00-2-1z" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="tlabel">抓手</span><kbd>H</kbd>
+      </button>
+      <div class="dock-sep"></div>
+      <button class="tool" data-tool="note" title="便签 (N)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v10l-5 5H5z" stroke-linejoin="round"/><path d="M14 19v-5h5"/></svg>
+        <span class="tlabel">便签</span><kbd>N</kbd>
+      </button>
+      <button class="tool" data-tool="pen" title="画笔 (P)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20l4-1L20 7l-3-3L5 16z" stroke-linejoin="round"/><path d="M14 6l4 4"/></svg>
+        <span class="tlabel">画笔</span><kbd>P</kbd>
+      </button>
+      <button class="tool" data-tool="connect" title="连线 (L)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="18" r="2.4"/><path d="M8 8l8 8"/></svg>
+        <span class="tlabel">连线</span><kbd>L</kbd>
+      </button>
+      <button class="tool" id="upload-img-btn" title="插入图片（支持 Ctrl+V 粘贴或拖拽）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+        <span class="tlabel">图片</span>
+      </button>
+    </div>
+    <input type="file" id="image-upload" accept="image/*" style="display:none" />
+
+    <!-- 左下角缩放与快捷键帮助 -->
+    <div class="zoom-dock">
+      <div class="zoom">
+        <button class="zbtn" id="zoom-out" title="缩小 (-)">−</button>
+        <button class="zval" id="zoom-reset" title="重置视图至 100% (Ctrl+0)">100%</button>
+        <button class="zbtn" id="zoom-in" title="放大 (+)">+</button>
+        <button class="iconbtn" id="fit" title="适应全部内容 (Shift+1)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <button class="iconbtn help-btn" id="help-btn" title="操作与快捷键说明">?</button>
+    </div>
+
+    <!-- 按需展开的快捷键说明浮层 -->
+    <div class="hint" id="hint-box" hidden>
+      <button class="hint-close" id="hint-close-btn" title="关闭">×</button>
+      <div class="hint-title">操作与快捷键</div>
+      <div class="hint-grid">
+        <span><b>框选 / 多选</b></span><span>空白拖拽框选 · <kbd>Shift</kbd>+点击加选 · <kbd>Ctrl+A</kbd> 全选</span>
+        <span><b>新建 / 编辑</b></span><span>双击空白新建便签 · 双击便签或按 <kbd>Enter</kbd> 编辑</span>
+        <span><b>画布导航</b></span><span>滚轮平移 · <kbd>Ctrl</kbd>+滚轮缩放 · <kbd>Space</kbd> 抓手平移</span>
+        <span><b>微调 / 层级</b></span><span>方向键微调（<kbd>Shift</kbd> 10px）· <kbd>]</kbd>/<kbd>[</kbd> 置顶/置底</span>
+        <span><b>编辑 / 视图</b></span><span><kbd>Ctrl+D</kbd> 复制 · <kbd>Del</kbd> 删除 · <kbd>Shift+1</kbd> 适应内容</span>
+        <span><b>图片 / 菜单</b></span><span><kbd>Ctrl+V</kbd> 粘贴或拖入图片 · 右键打开快捷菜单</span>
+      </div>
+    </div>
+
+    <!-- 右下角迷你地图 -->
+    <div class="minimap" id="minimap">
+      <span class="mm-title">迷你地图</span>
+      <canvas id="mm"></canvas>
+    </div>
+
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <!-- 右键快捷菜单（区分元素与空白画布） -->
+  <div class="ctx-menu" id="ctx-menu" hidden role="menu">
+    <button type="button" data-scope="el" data-action="edit"><span>编辑文字</span><kbd>Enter</kbd></button>
+    <button type="button" data-scope="el" data-action="duplicate"><span>复制</span><kbd>Ctrl+D</kbd></button>
+    <div class="ctx-menu-sep" data-scope="el"></div>
+    <button type="button" data-scope="el" data-action="front"><span>置于顶层</span><kbd>]</kbd></button>
+    <button type="button" data-scope="el" data-action="back"><span>置于底层</span><kbd>[</kbd></button>
+    <button type="button" data-scope="el" data-action="reset-rot"><span>重置旋转</span></button>
+    <div class="ctx-menu-sep" data-scope="el"></div>
+    <button type="button" data-scope="el" data-action="delete" class="danger"><span>删除</span><kbd>Del</kbd></button>
+
+    <button type="button" data-scope="blank" data-action="new-note"><span>在此处新建便签</span></button>
+    <button type="button" data-scope="blank" data-action="select-all"><span>全选画布</span><kbd>Ctrl+A</kbd></button>
+    <div class="ctx-menu-sep" data-scope="blank"></div>
+    <button type="button" data-scope="blank" data-action="fit"><span>适应全部内容</span><kbd>Shift+1</kbd></button>
+    <button type="button" data-scope="blank" data-action="zoom-reset"><span>重置视图 100%</span><kbd>Ctrl+0</kbd></button>
+  </div>
+</div>
+</body>
+</html>
