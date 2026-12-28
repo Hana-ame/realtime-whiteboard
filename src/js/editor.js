@@ -98,7 +98,10 @@ export function closeEditor(save) {
   const nextText = editor ? editor.value : '';
   clearThrottled(id);
   state.editingId = null;
-  if (editor) editor.style.display = 'none';
+  if (editor) {
+    editor.style.display = 'none';
+    if (typeof editor.blur === 'function') editor.blur();
+  }
   if (save && n) {
     const changed = nextText !== editOriginalText;
     n.text = nextText;
