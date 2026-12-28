@@ -4,20 +4,21 @@
  */
 
 import {
-  state, pushUndo, removeEl, upsert, bringToFront,
+  state, pushUndo, removeEl, removeSelected, upsert, bringToFront, sendToBack,
   undo, redo, undoStack, duplicateSelected,
+  getSelectedIds, isSelected, setSelection, clearSelection, toggleSelection,
 } from './state.js';
 import { screenToWorld, uid, clamp, toast, roundCoord } from './utils.js';
 import { requestRender } from './renderer.js';
 import { openEditor, closeEditor, positionEditor } from './editor.js';
 import { broadcastCursor, broadcastThrottled, clearThrottled } from './network.js';
-import { selectTool, updateZoomLabel, updateDeleteBtn } from './toolbar.js';
+import { selectTool, updateZoomLabel, updateDeleteBtn, zoomBy, fitToContent, resetView } from './toolbar.js';
 import {
   NOTE_W, NOTE_H, ROTATE_OFFSET,
   elCenter, rotatePointAround, hitNote, distToSeg, distToStroke,
   noteCenter, rectEdgePoint, connEndpoints, pick,
-  noteHandles, hitHandle, hitRotateHandle, contentBounds,
-  simplifyStrokePoints,
+  noteHandles, hitHandle, hitRotateHandle, handleCursor,
+  contentBounds, elementsInBox, simplifyStrokePoints,
 } from './geometry.js';
 
 // Re-export geometry functions for backward compatibility (e.g. rotate.test.mjs)
@@ -65,15 +66,14 @@ function createConnectionIfValid(fromId, toId) {
     rev: 0,
   };
   upsert(c);
-  state.selectedId = c.id;
-  updateDeleteBtn();
+  setSelection([c.id]);
   toast('已连接');
   return true;
 }
 
 /**
  * Create a note centred on a world-space point, select it and open its editor.
- * Shared by the Note tool and double-clicking blank canvas with the Select tool.
+ * Shared by the Note tool, double-clicking blank canvas, and the blank context menu.
  */
 function createNoteAt(wp) {
   pushUndo();
@@ -93,8 +93,7 @@ function createNoteAt(wp) {
     rev: 0,
   };
   upsert(n);
-  state.selectedId = n.id;
-  updateDeleteBtn();
+  setSelection([n.id]);
   if (state.tool !== 'select') selectTool('select');
   openEditor(n, { skipHistory: true });
   return n;
@@ -163,8 +162,7 @@ export function insertImageFile(file) {
         rev: 0,
       };
       upsert(imageEl, true);
-      state.selectedId = imageEl.id;
-      updateDeleteBtn();
+      setSelection([imageEl.id]);
       selectTool('select');
       toast('已插入' + (isGif ? '动图' : '图片'));
     };
@@ -173,21 +171,88 @@ export function insertImageFile(file) {
   reader.readAsDataURL(file);
 }
 
+/**
+ * Nudge all currently selected movable elements by (dx, dy) in world space.
+ */
+function nudgeSelected(dx, dy) {
+  const ids = getSelectedIds();
+  const movable = ids
+    .map(id => state.elements[id])
+    .filter(el => el && (el.type === 'note' || el.type === 'image' || el.type === 'stroke'));
+  if (!movable.length) return;
+  pushUndo();
+  for (const el of movable) {
+    if (el.type === 'note' || el.type === 'image') {
+      el.x = Math.round((el.x || 0) + dx);
+      el.y = Math.round((el.y || 0) + dy);
+    } else if (el.type === 'stroke' && Array.isArray(el.points)) {
+      el.points = el.points.map(p => ({ x: roundCoord(p.x + dx), y: roundCoord(p.y + dy) }));
+    }
+    upsert(el, true);
+  }
+}
+
 export function initInteraction() {
   const canvas = document.getElementById('board');
   const stage = document.getElementById('stage');
   const mm = document.getElementById('mm');
 
   const ctxMenu = document.getElementById('ctx-menu');
+  let ctxWorld = { x: 0, y: 0 };
   const hideCtxMenu = () => {
     if (ctxMenu) ctxMenu.hidden = true;
   };
+
+  function setMenuVisible(selector, visible) {
+    if (!ctxMenu || !ctxMenu.querySelectorAll) return;
+    ctxMenu.querySelectorAll(selector).forEach(el => {
+      el.hidden = !visible;
+    });
+  }
+
+  function updateHoverAndCursor(sp, wp) {
+    if (state.drag) return;
+    const prevHover = state.hoverId;
+    let nextHover = null;
+    let cursor = '';
+
+    if (state.tool === 'pan' || state.spaceDown) {
+      cursor = 'grab';
+    } else if (state.tool === 'select') {
+      const sel = state.selectedId && state.elements[state.selectedId];
+      if (sel && (sel.type === 'note' || sel.type === 'image')) {
+        if (hitRotateHandle(sel, sp)) {
+          cursor = 'grab';
+        } else {
+          const hk = hitHandle(sel, sp);
+          if (hk) cursor = handleCursor(hk, sel.rotation || 0);
+        }
+      }
+      if (!cursor) {
+        const hit = pick(wp);
+        if (hit) {
+          nextHover = hit.id;
+          cursor = 'move';
+        }
+      }
+    } else if (state.tool === 'connect') {
+      const hit = pick(wp);
+      if (hit && (hit.type === 'note' || hit.type === 'image')) {
+        nextHover = hit.id;
+        cursor = 'pointer';
+      }
+    }
+
+    if (canvas && canvas.style) canvas.style.cursor = cursor;
+    state.hoverId = nextHover;
+    if (prevHover !== nextHover) requestRender();
+  }
 
   canvas.addEventListener('pointerdown', e => {
     if (state.editingId != null) closeEditor(true);
     if (e.button === 2) return;
     hideCtxMenu();
-    canvas.setPointerCapture(e.pointerId);
+    if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
     const sp = getPos(e, canvas);
     const wp = screenToWorld(sp.x, sp.y, state.view);
     state.pointerWorld = wp;
@@ -199,7 +264,7 @@ export function initInteraction() {
       return;
     }
 
-    // 1. Rotation handle check on currently selected note/image
+    // 1. Rotation handle check on single selected note/image
     if (state.selectedId && state.elements[state.selectedId]) {
       const sel = state.elements[state.selectedId];
       if ((sel.type === 'note' || sel.type === 'image') && hitRotateHandle(sel, sp)) {
@@ -214,12 +279,13 @@ export function initInteraction() {
           moved: false,
           pointerId: e.pointerId,
         };
+        if (canvas.style) canvas.style.cursor = 'grabbing';
         requestRender();
         return;
       }
     }
 
-    // 2. Resize handle check on currently selected note/image
+    // 2. Resize handle check on single selected note/image
     if (state.selectedId && state.elements[state.selectedId]) {
       const sel = state.elements[state.selectedId];
       if (sel.type === 'note' || sel.type === 'image') {
@@ -266,7 +332,6 @@ export function initInteraction() {
       const hit = pick(wp);
       const isConnectable = hit && (hit.type === 'note' || hit.type === 'image');
       if (state.connectFrom && isConnectable && hit.id !== state.connectFrom) {
-        // Complete two-click connection immediately
         createConnectionIfValid(state.connectFrom, hit.id);
         state.connectFrom = null;
         state.drag = null;
@@ -276,11 +341,9 @@ export function initInteraction() {
       if (isConnectable) {
         state.connectFrom = hit.id;
         state.drag = { mode: 'connect', fromId: hit.id, moved: false, pointerId: e.pointerId };
-        toast('已选起点，点击另一个便签或图片完成连线');
+        toast('已选起点，点击或拖到另一个便签/图片完成连线');
       } else {
         state.connectFrom = null;
-        state.drag = { mode: 'pan', sx: sp.x, sy: sp.y, vx: state.view.x, vy: state.view.y, pointerId: e.pointerId };
-        stage.classList.add('panning');
       }
       requestRender();
       return;
@@ -289,9 +352,8 @@ export function initInteraction() {
     if (state.tool === 'note') {
       const hit = pick(wp);
       if (hit && hit.type === 'note') {
-        state.selectedId = hit.id;
+        setSelection([hit.id]);
         bringToFront(hit.id);
-        updateDeleteBtn();
         selectTool('select');
         pushUndo();
         state.drag = { mode: 'move', id: hit.id, dx: wp.x - hit.x, dy: wp.y - hit.y, moved: false, pointerId: e.pointerId };
@@ -302,20 +364,63 @@ export function initInteraction() {
       return;
     }
 
-    // 4. Default select / move / pan behavior
+    // 4. Select mode: marquee box on blank canvas, Shift+Click multi-select, or move
     const hit = pick(wp);
     if (!hit) {
-      state.selectedId = null;
-      updateDeleteBtn();
-      state.drag = { mode: 'pan', sx: sp.x, sy: sp.y, vx: state.view.x, vy: state.view.y, pointerId: e.pointerId };
-      stage.classList.add('panning');
+      const baseSelection = e.shiftKey ? getSelectedIds() : [];
+      if (!e.shiftKey) clearSelection();
+      state.marquee = null;
+      state.drag = {
+        mode: 'marquee',
+        sx: wp.x,
+        sy: wp.y,
+        spX: sp.x,
+        spY: sp.y,
+        baseSelection,
+        moved: false,
+        pointerId: e.pointerId,
+      };
       requestRender();
       return;
     }
 
-    state.selectedId = hit.id;
-    bringToFront(hit.id);
-    updateDeleteBtn();
+    if (e.shiftKey) {
+      toggleSelection(hit.id);
+      return;
+    }
+
+    if (!isSelected(hit.id)) {
+      setSelection([hit.id]);
+      bringToFront(hit.id);
+    }
+
+    const selIds = getSelectedIds();
+    if (selIds.length > 1) {
+      const items = [];
+      for (const id of selIds) {
+        const el = state.elements[id];
+        if (!el) continue;
+        if (el.type === 'note' || el.type === 'image') {
+          items.push({ id, type: el.type, origX: el.x, origY: el.y });
+        } else if (el.type === 'stroke' && Array.isArray(el.points)) {
+          items.push({ id, type: 'stroke', origPoints: el.points.map(p => ({ x: p.x, y: p.y })) });
+        }
+      }
+      if (items.length) {
+        pushUndo();
+        state.drag = {
+          mode: 'move-multi',
+          sx: wp.x,
+          sy: wp.y,
+          items,
+          moved: false,
+          pointerId: e.pointerId,
+        };
+      }
+      requestRender();
+      return;
+    }
+
     if (hit.type === 'note' || hit.type === 'image') {
       pushUndo();
       state.drag = { mode: 'move', id: hit.id, dx: wp.x - hit.x, dy: wp.y - hit.y, moved: false, pointerId: e.pointerId };
@@ -340,11 +445,11 @@ export function initInteraction() {
     state.pointerWorld = wp;
     broadcastCursor(wp);
 
-    if (state.tool === 'connect' && state.connectFrom && !state.drag) {
-      requestRender();
+    if (!state.drag) {
+      updateHoverAndCursor(sp, wp);
+      if (state.tool === 'connect' && state.connectFrom) requestRender();
+      return;
     }
-
-    if (!state.drag) return;
     if (state.drag.pointerId !== e.pointerId) return;
 
     if (state.drag.mode === 'pan') {
@@ -354,6 +459,37 @@ export function initInteraction() {
         const n = state.elements[state.editingId];
         if (n) positionEditor(n);
       }
+      requestRender();
+      return;
+    }
+
+    if (state.drag.mode === 'marquee') {
+      if (!state.drag.moved && Math.hypot(sp.x - state.drag.spX, sp.y - state.drag.spY) < 4) {
+        return;
+      }
+      state.drag.moved = true;
+      state.marquee = { x0: state.drag.sx, y0: state.drag.sy, x1: wp.x, y1: wp.y };
+      const inBox = elementsInBox(state.marquee);
+      const merged = new Set([...state.drag.baseSelection, ...inBox]);
+      setSelection(merged);
+      return;
+    }
+
+    if (state.drag.mode === 'move-multi') {
+      const dx = wp.x - state.drag.sx;
+      const dy = wp.y - state.drag.sy;
+      for (const item of state.drag.items) {
+        const el = state.elements[item.id];
+        if (!el) continue;
+        if (item.type === 'note' || item.type === 'image') {
+          el.x = Math.round(item.origX + dx);
+          el.y = Math.round(item.origY + dy);
+        } else if (item.type === 'stroke') {
+          el.points = item.origPoints.map(p => ({ x: roundCoord(p.x + dx), y: roundCoord(p.y + dy) }));
+        }
+        broadcastThrottled(el);
+      }
+      state.drag.moved = true;
       requestRender();
       return;
     }
@@ -462,6 +598,8 @@ export function initInteraction() {
 
     if (state.drag.mode === 'connect') {
       state.drag.moved = true;
+      const hit = pick(wp);
+      state.hoverId = (hit && (hit.type === 'note' || hit.type === 'image') && hit.id !== state.connectFrom) ? hit.id : null;
       requestRender();
       return;
     }
@@ -478,7 +616,20 @@ export function initInteraction() {
       clearThrottled(dragId);
     }
 
-    if (mode === 'draw') {
+    if (mode === 'marquee') {
+      state.marquee = null;
+    } else if (mode === 'move-multi') {
+      const items = state.drag.items || [];
+      for (const item of items) clearThrottled(item.id);
+      if (moved) {
+        for (const item of items) {
+          const el = state.elements[item.id];
+          if (el) upsert(el);
+        }
+      } else if (undoStack.length) {
+        undoStack.pop();
+      }
+    } else if (mode === 'draw') {
       const s = state.elements[dragId];
       if (s) {
         if (s.points.length > 3) {
@@ -502,20 +653,26 @@ export function initInteraction() {
           createConnectionIfValid(state.connectFrom, hit.id);
           state.connectFrom = null;
         }
-        // If released on the same source element, keep `state.connectFrom` active
-        // so the user can click the target element next (two-click connect UX)
       } else {
         state.connectFrom = null;
       }
     }
     state.drag = null;
     stage.classList.remove('panning');
+    if (canvas.style) canvas.style.cursor = '';
     requestRender();
   });
 
   canvas.addEventListener('pointercancel', () => {
     if (state.drag) {
-      if (state.drag.id) {
+      if (state.drag.mode === 'marquee') {
+        state.marquee = null;
+      } else if (state.drag.mode === 'move-multi') {
+        for (const item of state.drag.items || []) {
+          clearThrottled(item.id);
+          if (state.drag.moved && state.elements[item.id]) upsert(state.elements[item.id]);
+        }
+      } else if (state.drag.id) {
         if (state.drag.moved && state.elements[state.drag.id]) {
           upsert(state.elements[state.drag.id]);
         }
@@ -523,6 +680,7 @@ export function initInteraction() {
       }
       state.drag = null;
       stage.classList.remove('panning');
+      if (canvas.style) canvas.style.cursor = '';
       requestRender();
     }
   });
@@ -532,31 +690,44 @@ export function initInteraction() {
     const wp = screenToWorld(sp.x, sp.y, state.view);
     const hit = pick(wp);
     if (hit && hit.type === 'note') {
-      state.selectedId = hit.id;
+      setSelection([hit.id]);
       bringToFront(hit.id);
-      updateDeleteBtn();
       openEditor(hit);
     } else if (!hit && state.tool === 'select') {
       createNoteAt(wp);
     }
   });
 
-  // Right-click opens a small menu instead of silently deleting the element.
+  // Right-click opens a contextual menu for both elements and blank canvas.
   canvas.addEventListener('contextmenu', e => {
     e.preventDefault();
     hideCtxMenu();
     if (state.editingId != null) return;
     const sp = getPos(e, canvas);
     const wp = screenToWorld(sp.x, sp.y, state.view);
+    ctxWorld = wp;
     const hit = pick(wp);
-    if (!hit) return;
-    state.selectedId = hit.id;
-    updateDeleteBtn();
-    requestRender();
+
+    if (hit) {
+      if (!isSelected(hit.id)) {
+        setSelection([hit.id]);
+      }
+      const selIds = getSelectedIds();
+      const single = selIds.length === 1 ? state.elements[selIds[0]] : null;
+      setMenuVisible('[data-scope="blank"]', false);
+      setMenuVisible('[data-scope="el"]', true);
+      setMenuVisible('[data-action="edit"]', Boolean(single && single.type === 'note'));
+      setMenuVisible('[data-action="duplicate"]', selIds.some(id => state.elements[id]?.type !== 'connection'));
+      setMenuVisible('[data-action="reset-rot"]', Boolean(single && (single.type === 'note' || single.type === 'image') && single.rotation));
+    } else {
+      setMenuVisible('[data-scope="el"]', false);
+      setMenuVisible('[data-scope="blank"]', true);
+    }
+
     if (!ctxMenu) return;
     ctxMenu.hidden = false;
     const r = ctxMenu.getBoundingClientRect();
-    const menuW = r.width || 128, menuH = r.height || 84;
+    const menuW = r.width || 156, menuH = r.height || 140;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
     ctxMenu.style.left = x + 'px';
@@ -568,15 +739,50 @@ export function initInteraction() {
       const btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
       if (!btn) return;
       const action = btn.dataset.action;
-      const id = state.selectedId;
       hideCtxMenu();
-      if (!id || !state.elements[id]) return;
-      if (action === 'duplicate') {
+
+      if (action === 'new-note') {
+        createNoteAt(ctxWorld);
+        return;
+      }
+      if (action === 'select-all') {
+        setSelection(Object.keys(state.elements));
+        return;
+      }
+      if (action === 'fit') {
+        fitToContent();
+        return;
+      }
+      if (action === 'zoom-reset') {
+        resetView();
+        return;
+      }
+
+      const selIds = getSelectedIds();
+      if (!selIds.length) return;
+      if (action === 'edit' && selIds.length === 1) {
+        const el = state.elements[selIds[0]];
+        if (el && el.type === 'note') openEditor(el);
+      } else if (action === 'duplicate') {
         duplicateSelected();
-      } else if (action === 'delete') {
+      } else if (action === 'front') {
         pushUndo();
-        removeEl(id);
-        toast('已删除');
+        for (const id of selIds) bringToFront(id);
+        toast('已置于顶层');
+      } else if (action === 'back') {
+        pushUndo();
+        for (const id of selIds) sendToBack(id);
+        toast('已置于底层');
+      } else if (action === 'reset-rot' && selIds.length === 1) {
+        const el = state.elements[selIds[0]];
+        if (el && (el.type === 'note' || el.type === 'image')) {
+          pushUndo();
+          el.rotation = 0;
+          upsert(el);
+          toast('旋转已复位');
+        }
+      } else if (action === 'delete') {
+        removeSelected();
       }
     });
     window.addEventListener('pointerdown', e => {
@@ -597,8 +803,6 @@ export function initInteraction() {
     const dy = (e.deltaY || 0) * unit;
 
     if (e.ctrlKey || e.metaKey) {
-      // Ctrl/Cmd + wheel (and trackpad pinch, which browsers report with ctrlKey)
-      // zooms around the pointer, matching standard whiteboard/figure editors.
       const before = screenToWorld(sp.x, sp.y, state.view);
       const zoomFactor = Math.exp(-dy * 0.0025);
       const newScale = clamp(state.view.scale * zoomFactor, 0.15, 6);
@@ -607,8 +811,6 @@ export function initInteraction() {
       state.view.y = sp.y - before.y * newScale;
       updateZoomLabel();
     } else {
-      // Plain wheel / two-finger scroll pans the canvas. Shift+wheel scrolls
-      // horizontally when the device reports only deltaY.
       let panX = dx, panY = dy;
       if (e.shiftKey && dx === 0) {
         panX = dy;
@@ -643,7 +845,7 @@ export function initInteraction() {
 
     if (e.code === 'Space') {
       state.spaceDown = true;
-      stage.classList.add('space');
+      stage.classList.add('space-pan');
       e.preventDefault();
       return;
     }
@@ -653,13 +855,21 @@ export function initInteraction() {
         return;
       }
       state.connectFrom = null;
-      if (state.selectedId) {
-        state.selectedId = null;
-        updateDeleteBtn();
+      if (getSelectedIds().length > 0) {
+        clearSelection();
       } else if (state.tool !== 'select') {
         selectTool('select');
       }
       requestRender();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      const allIds = Object.keys(state.elements);
+      if (allIds.length) {
+        setSelection(allIds);
+        toast(`已全选 ${allIds.length} 个元素`);
+      }
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -673,18 +883,65 @@ export function initInteraction() {
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
-      if (state.selectedId) {
+      if (getSelectedIds().length > 0) {
         e.preventDefault();
         duplicateSelected();
       }
       return;
     }
     if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (state.selectedId) {
-        pushUndo();
-        removeEl(state.selectedId);
+      if (getSelectedIds().length > 0) {
+        e.preventDefault();
+        removeSelected();
       }
       return;
+    }
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+      const selIds = getSelectedIds();
+      if (selIds.length === 1) {
+        const el = state.elements[selIds[0]];
+        if (el && el.type === 'note') {
+          e.preventDefault();
+          openEditor(el);
+          return;
+        }
+      }
+    }
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (getSelectedIds().length > 0) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : (e.key === 'ArrowRight' ? step : 0);
+        const dy = e.key === 'ArrowUp' ? -step : (e.key === 'ArrowDown' ? step : 0);
+        nudgeSelected(dx, dy);
+        return;
+      }
+    }
+    if (!e.ctrlKey && !e.metaKey && (e.key === ']' || e.key === '[')) {
+      const selIds = getSelectedIds();
+      if (selIds.length > 0) {
+        e.preventDefault();
+        pushUndo();
+        for (const id of selIds) {
+          if (e.key === ']') bringToFront(id);
+          else sendToBack(id);
+        }
+        toast(e.key === ']' ? '已置于顶层' : '已置于底层');
+        return;
+      }
+    }
+    if (e.shiftKey && e.code === 'Digit1' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      fitToContent();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+      e.preventDefault(); resetView(); return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (e.key === '=' || e.key === '+') { e.preventDefault(); zoomBy(1.2); return; }
+      if (e.key === '-') { e.preventDefault(); zoomBy(1 / 1.2); return; }
+      if (e.key === '0') { e.preventDefault(); resetView(); return; }
     }
     if (e.shiftKey && state.selectedId && state.elements[state.selectedId]) {
       const el = state.elements[state.selectedId];
@@ -719,7 +976,8 @@ export function initInteraction() {
   window.addEventListener('keyup', e => {
     if (e.code === 'Space') {
       state.spaceDown = false;
-      stage.classList.remove('space');
+      stage.classList.remove('space-pan');
+      if (canvas.style) canvas.style.cursor = '';
     }
   });
 
@@ -755,6 +1013,7 @@ export function initInteraction() {
     if (state.drag) {
       if (state.drag.id) clearThrottled(state.drag.id);
       state.drag = null;
+      state.marquee = null;
       stage.classList.remove('panning');
     }
     const rect = canvas.getBoundingClientRect();

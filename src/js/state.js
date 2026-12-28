@@ -1,5 +1,5 @@
 /**
- * State management, undo/redo history, and persistence for the whiteboard
+ * State management, undo/redo history, multi-selection, and persistence for the whiteboard
  * @module state
  */
 
@@ -15,6 +15,9 @@ export const state = {
   view: { x: 0, y: 0, scale: 1 },
   elements: {},
   selectedId: null,
+  selectedIds: new Set(),
+  hoverId: null,
+  marquee: null,
   tool: 'select',
   noteColor: NOTE_COLORS[0],
   penColor: PEN_COLORS[1],
@@ -134,17 +137,88 @@ function notifyHistory() {
 }
 
 /**
- * Reset whiteboard state cleanly (useful for room transitions and tests)
- * @param {boolean} [clearHistory=true]
+ * Return all currently selected element IDs that still exist in state.elements.
+ * Stays backward-compatible with callers/tests that mutate `state.selectedId` directly.
+ * @returns {string[]}
  */
-export function resetState(clearHistory = true) {
+export function getSelectedIds() {
+  if (state.selectedIds && state.selectedIds.size > 0) {
+    const valid = [];
+    for (const id of state.selectedIds) {
+      if (state.elements[id]) valid.push(id);
+    }
+    if (valid.length > 0) return valid;
+  }
+  if (state.selectedId && state.elements[state.selectedId]) {
+    return [state.selectedId];
+  }
+  return [];
+}
+
+/**
+ * Check whether an element ID is currently selected.
+ * @param {string} id
+ * @returns {boolean}
+ */
+export function isSelected(id) {
+  if (!id || !state.elements[id]) return false;
+  if (state.selectedIds && state.selectedIds.size > 0) {
+    return state.selectedIds.has(id);
+  }
+  return state.selectedId === id;
+}
+
+/**
+ * Set the active selection (0, 1, or many element IDs) and sync `state.selectedId`.
+ * @param {Iterable<string>} ids
+ */
+export function setSelection(ids) {
+  const next = new Set();
+  if (ids) {
+    for (const id of ids) {
+      if (id && state.elements[id]) next.add(id);
+    }
+  }
+  state.selectedIds = next;
+  state.selectedId = next.size === 1 ? next.values().next().value : null;
+  notifySelection();
+  notifyRender();
+}
+
+/**
+ * Clear all selections.
+ */
+export function clearSelection() {
+  setSelection([]);
+}
+
+/**
+ * Toggle an element ID in/out of the current selection (Shift+Click).
+ * @param {string} id
+ */
+export function toggleSelection(id) {
+  if (!id || !state.elements[id]) return;
+  const current = new Set(getSelectedIds());
+  if (current.has(id)) current.delete(id);
+  else current.add(id);
+  setSelection(current);
+}
+
+/**
+ * Reset whiteboard state cleanly (useful for room transitions and tests)
+ * @param {boolean} [clearHistoryFlag=true]
+ */
+export function resetState(clearHistoryFlag = true) {
   state.elements = {};
   state.selectedId = null;
+  state.selectedIds = new Set();
+  state.hoverId = null;
+  state.marquee = null;
   state.editingId = null;
   state.drag = null;
   state.connectFrom = null;
   state.__mut++;
-  if (clearHistory) {
+  if (clearHistoryFlag) {
     undoStack.length = 0;
     redoStack.length = 0;
     tombstones.clear();
@@ -218,6 +292,7 @@ export function undo() {
 
   state.elements = restored;
   state.selectedId = null;
+  state.selectedIds = new Set();
   state.__mut++;
   broadcastHistoryDelta(before, restored);
   persist();
@@ -250,6 +325,7 @@ export function redo() {
 
   state.elements = restored;
   state.selectedId = null;
+  state.selectedIds = new Set();
   state.__mut++;
   broadcastHistoryDelta(before, restored);
   persist();
@@ -281,7 +357,7 @@ export function upsert(el, doBroadcast = true) {
 }
 
 /**
- * Bring an element to the top of the z-order if it is not already at the top
+ * Bring an element to the top of the z-order if it is not already uniquely at the top
  * @param {string} id
  */
 export function bringToFront(id) {
@@ -300,6 +376,25 @@ export function bringToFront(id) {
 }
 
 /**
+ * Send an element to the bottom of the z-order if it is not already uniquely at the bottom
+ * @param {string} id
+ */
+export function sendToBack(id) {
+  if (!state.elements[id]) return;
+  const el = state.elements[id];
+  let minZ = el.z || 0;
+  for (const k in state.elements) {
+    const z = state.elements[k].z || 0;
+    if (z < minZ) minZ = z;
+  }
+  if (el.z === minZ && Object.keys(state.elements).filter(k => (state.elements[k].z || 0) === minZ).length <= 1) {
+    return;
+  }
+  el.z = minZ - 1;
+  upsert(el, true);
+}
+
+/**
  * Remove an element by ID and cascade-delete any attached connections
  * @param {string} id
  * @param {boolean} [doBroadcast=true]
@@ -310,6 +405,7 @@ export function removeEl(id, doBroadcast = true) {
   if (el.type === 'image') notifyClearImageCache(id);
   delete state.elements[id];
   if (state.selectedId === id) state.selectedId = null;
+  if (state.selectedIds) state.selectedIds.delete(id);
   const delRev = recordTombstone(id, el.rev || 0);
 
   const linkedConnections = [];
@@ -322,8 +418,14 @@ export function removeEl(id, doBroadcast = true) {
   for (const connId of linkedConnections) {
     const connEl = state.elements[connId];
     delete state.elements[connId];
+    if (state.selectedId === connId) state.selectedId = null;
+    if (state.selectedIds) state.selectedIds.delete(connId);
     const connRev = recordTombstone(connId, connEl?.rev || 0);
     if (doBroadcast) notifyBroadcast({ t: 'delete', id: connId, rev: connRev });
+  }
+
+  if (state.selectedIds && state.selectedIds.size === 1) {
+    state.selectedId = state.selectedIds.values().next().value;
   }
 
   state.__mut++;
@@ -335,35 +437,59 @@ export function removeEl(id, doBroadcast = true) {
 }
 
 /**
- * Duplicate the currently selected element with a small spatial offset
- * @returns {Object|null} The duplicated element
+ * Remove all currently selected elements in a single undo step.
+ * @returns {number} Number of removed elements
+ */
+export function removeSelected() {
+  const ids = getSelectedIds();
+  if (!ids.length) return 0;
+  pushUndo();
+  for (const id of ids) {
+    if (state.elements[id]) removeEl(id, true);
+  }
+  state.selectedId = null;
+  state.selectedIds = new Set();
+  notifySelection();
+  toast(ids.length > 1 ? `已删除 ${ids.length} 个元素` : '已删除');
+  return ids.length;
+}
+
+/**
+ * Duplicate the currently selected element(s) with a small spatial offset.
+ * @returns {Object|null} The first duplicated element (backward-compatible return value)
  */
 export function duplicateSelected() {
-  const id = state.selectedId;
-  if (!id || !state.elements[id]) return null;
-  const src = state.elements[id];
-  if (src.type === 'connection') return null;
+  const ids = getSelectedIds();
+  const sources = ids
+    .map(id => state.elements[id])
+    .filter(el => el && el.type !== 'connection');
+  if (!sources.length) return null;
 
   pushUndo();
-  const copy = deepCopy(src);
-  copy.id = uid();
-  copy.rev = 0;
-  const offset = 24;
-  if (copy.type === 'note' || copy.type === 'image') {
-    copy.x = (copy.x || 0) + offset;
-    copy.y = (copy.y || 0) + offset;
-  } else if (copy.type === 'stroke' && Array.isArray(copy.points)) {
-    copy.points = copy.points.map(p => ({ x: p.x + offset, y: p.y + offset }));
-  }
   let maxZ = 0;
   for (const k in state.elements) {
     const z = state.elements[k].z || 0;
     if (z > maxZ) maxZ = z;
   }
-  copy.z = maxZ + 1;
-  upsert(copy, true);
-  state.selectedId = copy.id;
-  notifySelection();
-  toast('已复制元素');
-  return copy;
+
+  const offset = 24;
+  const created = [];
+  for (const src of sources) {
+    const copy = deepCopy(src);
+    copy.id = uid();
+    copy.rev = 0;
+    if (copy.type === 'note' || copy.type === 'image') {
+      copy.x = (copy.x || 0) + offset;
+      copy.y = (copy.y || 0) + offset;
+    } else if (copy.type === 'stroke' && Array.isArray(copy.points)) {
+      copy.points = copy.points.map(p => ({ x: p.x + offset, y: p.y + offset }));
+    }
+    copy.z = ++maxZ;
+    upsert(copy, true);
+    created.push(copy);
+  }
+
+  setSelection(created.map(c => c.id));
+  toast(created.length > 1 ? `已复制 ${created.length} 个元素` : '已复制元素');
+  return created[0];
 }

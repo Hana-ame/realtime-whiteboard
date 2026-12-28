@@ -1,22 +1,58 @@
-#app{position:fixed;inset:0;display:flex;flex-direction:column;}
-.topbar{
-  height:54px;flex:0 0 54px;background:var(--bar);color:var(--txt);
-  display:flex;align-items:center;gap:14px;padding:0 14px;
-  border-bottom:1px solid var(--bar-line);user-select:none;z-index:20;
-  flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
+#app {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  background: var(--bg);
 }
-.ctx-bar{
-  display:flex;flex:0 0 auto;background:var(--bar-2);color:var(--txt);
-  align-items:center;gap:10px;padding:5px 14px;
-  border-bottom:1px solid var(--bar-line);z-index:19;
-  flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;
-  height:38px;transition:opacity .15s;
+
+.topbar {
+  height: 48px;
+  background: var(--surface);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  flex-shrink: 0;
+  z-index: 20;
 }
-.ctx-bar.empty{opacity:1;}
-.ctx-empty-hint{display:none;color:var(--muted);font-size:12px;white-space:nowrap;}
-.ctx-bar.empty .ctx-empty-hint{display:inline;}
-.brand{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15px;letter-spacing:.3px;}
-.brand .dot{width:11px;height:11px;border-radius:3px;background:linear-gradient(135deg,#4c8bf5,#7c5cff);box-shadow:0 0 0 3px rgba(76,139,245,.18);}
-.brand small{color:var(--muted);font-weight:400;font-size:12px;}
-.sep{width:1px;height:26px;background:var(--bar-line);margin:0 4px;}
-.spacer{flex:1;}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.brand .dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.brand small {
+  color: var(--text-subtle);
+  font-weight: 500;
+  font-size: 11px;
+}
+
+.spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  background: var(--bg);
+}

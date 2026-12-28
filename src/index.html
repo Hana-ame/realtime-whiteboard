@@ -14,31 +14,9 @@
 </head>
 <body>
 <div id="app">
-  <!-- 顶栏 -->
+  <!-- 顶部精简协作栏 -->
   <div class="topbar">
     <div class="brand"><span class="dot"></span>协作白板 <small>Realtime Whiteboard</small></div>
-
-    <div class="tools" id="tools">
-      <button class="tool active" data-tool="select" title="选择 (V)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3l7 17 2.5-7L20 10z" stroke-linejoin="round"/></svg>选择 <kbd>V</kbd>
-      </button>
-      <button class="tool" data-tool="note" title="便签 (N)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v10l-5 5H5z" stroke-linejoin="round"/><path d="M14 19v-5h5"/></svg>便签 <kbd>N</kbd>
-      </button>
-      <button class="tool" data-tool="pen" title="画笔 (P)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20l4-1L20 7l-3-3L5 16z" stroke-linejoin="round"/><path d="M14 6l4 4"/></svg>画笔 <kbd>P</kbd>
-      </button>
-      <button class="tool" data-tool="connect" title="连线 (L)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="18" r="2.4"/><path d="M8 8l8 8"/></svg>连线 <kbd>L</kbd>
-      </button>
-      <button class="tool" data-tool="pan" title="平移 (H / 空格)">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11V5m0 0L6 8m3-3l3 3M15 13v6m0 0l3-3m-3 3l-3-3M4 11h6m4 0h6" stroke-linecap="round"/></svg>平移 <kbd>H</kbd>
-      </button>
-      <button class="tool" id="upload-img-btn" title="上传图片">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>图片
-      </button>
-    </div>
-    <input type="file" id="image-upload" accept="image/*" style="display:none" />
 
     <div class="history-btns">
       <button class="iconbtn" id="undo-btn" title="撤销 (Ctrl+Z)" disabled>
@@ -57,80 +35,137 @@
     </div>
 
     <div class="net">
-      <span class="net-id" id="my-id" title="当前房间ID（发给好友即可加入同屏）">房间: 连接中…</span>
-      <button class="iconbtn" id="share-link-btn" title="复制多人同屏房间链接">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+      <span class="net-id" id="my-id" title="点击复制当前房间ID（发给好友即可加入同屏）">房间: 连接中…</span>
+      <button class="share-pill" id="share-link-btn" title="复制多人同屏房间链接">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        <span>分享</span>
       </button>
-      <input id="remote-id" class="rid" placeholder="输入房间ID" />
-      <button class="tool mini" id="connect-btn">加入房间</button>
-      <button class="tool mini leave-btn" id="leave-btn" title="退出当前房间，返回个人画布" style="display:none;">离开房间</button>
+      <input id="remote-id" class="rid" placeholder="输入房间ID加入" />
+      <button class="tool mini" id="connect-btn">加入</button>
+      <button class="tool mini leave-btn" id="leave-btn" title="退出当前房间，返回个人画布" style="display:none;">离开</button>
       <span id="net-count" class="net-count">单人模式</span>
     </div>
-
-    <div class="sep"></div>
-
-    <div class="zoom">
-      <button class="zbtn" id="zoom-out" title="缩小">−</button>
-      <button class="zval" id="zoom-reset" title="重置视图">100%</button>
-      <button class="zbtn" id="zoom-in" title="放大">+</button>
-      <button class="iconbtn" id="fit" title="适应内容">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke-linecap="round"/></svg>
-      </button>
-    </div>
   </div>
 
-  <!-- 第二行：上下文属性栏 + 元素操作 -->
-  <div class="ctx-bar empty" id="ctx-bar">
-    <div class="ctx hidden" id="ctx-note">
-      <div class="swatches" id="note-swatches"></div>
-      <label class="fs-label">字号 <input type="range" id="note-font-size" min="0" max="100" value="17" class="fs-slider"/><span id="note-font-size-val">16</span></label>
-      <label class="fs-label">背景 <input type="range" id="note-bg-opacity" min="0" max="100" value="88" class="fs-slider"/><span id="note-bg-opacity-val">88</span></label>
-      <label class="fs-label">文字 <input type="range" id="note-text-opacity" min="0" max="100" value="72" class="fs-slider"/><span id="note-text-opacity-val">72</span></label>
-    </div>
-    <div class="ctx hidden" id="ctx-pen">
-      <div class="swatches" id="pen-swatches"></div>
-      <input type="color" id="pen-color" value="#e23b3b" title="自定义颜色"/>
-      <label>粗细 <input type="range" id="pen-size" min="1" max="24" value="4"/><span id="pen-size-val">4</span></label>
-    </div>
-    <div class="ctx hidden" id="ctx-connect">
-      <div class="swatches" id="conn-swatches"></div>
-      <input type="color" id="conn-color" value="#9aa0b4" title="连线颜色"/>
-    </div>
-    <span class="ctx-empty-hint" id="ctx-empty-hint">选中元素或切换工具后，这里显示对应样式</span>
-    <div class="spacer"></div>
-    <button class="tool mini" id="dup-btn" title="复制选中元素 (Ctrl+D)" style="display:none;">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
-      复制
-    </button>
-    <button class="tool mini" id="delete-btn" title="删除选中 (Del)" style="display:none;">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
-      删除
-    </button>
-  </div>
-
-  <!-- 画布 -->
+  <!-- 无限画布舞台 -->
   <div class="stage tool-select" id="stage">
     <canvas id="board"></canvas>
     <textarea id="editor" spellcheck="false" placeholder="输入内容…"></textarea>
 
+    <!-- 顶部居中悬浮属性条（无选中/非绘制工具时平滑隐藏，不造成布局跳动） -->
+    <div class="ctx-bar empty" id="ctx-bar">
+      <span class="sel-count" id="sel-count" style="display:none;">已选 2 项</span>
+      <div class="ctx hidden" id="ctx-note">
+        <div class="swatches" id="note-swatches"></div>
+        <div class="ctx-sep"></div>
+        <label class="fs-label">字号 <input type="range" id="note-font-size" min="0" max="100" value="17" class="fs-slider"/><span id="note-font-size-val">16</span></label>
+        <label class="fs-label">背景 <input type="range" id="note-bg-opacity" min="0" max="100" value="88" class="fs-slider"/><span id="note-bg-opacity-val">88</span></label>
+        <label class="fs-label">文字 <input type="range" id="note-text-opacity" min="0" max="100" value="72" class="fs-slider"/><span id="note-text-opacity-val">72</span></label>
+      </div>
+      <div class="ctx hidden" id="ctx-pen">
+        <div class="swatches" id="pen-swatches"></div>
+        <input type="color" id="pen-color" value="#e23b3b" title="自定义颜色"/>
+        <div class="ctx-sep"></div>
+        <label>粗细 <input type="range" id="pen-size" min="1" max="24" value="4"/><span id="pen-size-val">4</span></label>
+      </div>
+      <div class="ctx hidden" id="ctx-connect">
+        <div class="swatches" id="conn-swatches"></div>
+        <input type="color" id="conn-color" value="#9aa0b4" title="连线颜色"/>
+      </div>
+      <div class="ctx-actions">
+        <button class="tool mini" id="dup-btn" title="复制选中 (Ctrl+D)" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+          复制
+        </button>
+        <button class="tool mini danger-btn" id="delete-btn" title="删除选中 (Del)" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6"/></svg>
+          删除
+        </button>
+      </div>
+    </div>
+
+    <!-- 底部居中主工具浮岛（FigJam / Excalidraw 风格） -->
+    <div class="tools-dock" id="tools">
+      <button class="tool active" data-tool="select" title="选择 / 框选 (V)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3l7 17 2.5-7L20 10z" stroke-linejoin="round"/></svg>
+        <span class="tlabel">选择</span><kbd>V</kbd>
+      </button>
+      <button class="tool" data-tool="pan" title="抓手平移 (H / 按住空格)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 11V6a2 2 0 00-4 0v5M14 10V4a2 2 0 00-4 0v6M10 10.5V6a2 2 0 00-4 0v8l-1.5-1.5a2 2 0 00-2.8 2.8l4.8 5.2A4 4 0 009.4 22H15a5 5 0 005-5v-5a2 2 0 00-2-1z" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="tlabel">抓手</span><kbd>H</kbd>
+      </button>
+      <div class="dock-sep"></div>
+      <button class="tool" data-tool="note" title="便签 (N)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14v10l-5 5H5z" stroke-linejoin="round"/><path d="M14 19v-5h5"/></svg>
+        <span class="tlabel">便签</span><kbd>N</kbd>
+      </button>
+      <button class="tool" data-tool="pen" title="画笔 (P)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20l4-1L20 7l-3-3L5 16z" stroke-linejoin="round"/><path d="M14 6l4 4"/></svg>
+        <span class="tlabel">画笔</span><kbd>P</kbd>
+      </button>
+      <button class="tool" data-tool="connect" title="连线 (L)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="18" r="2.4"/><path d="M8 8l8 8"/></svg>
+        <span class="tlabel">连线</span><kbd>L</kbd>
+      </button>
+      <button class="tool" id="upload-img-btn" title="插入图片（支持 Ctrl+V 粘贴或拖拽）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+        <span class="tlabel">图片</span>
+      </button>
+    </div>
+    <input type="file" id="image-upload" accept="image/*" style="display:none" />
+
+    <!-- 左下角缩放与快捷键帮助 -->
+    <div class="zoom-dock">
+      <div class="zoom">
+        <button class="zbtn" id="zoom-out" title="缩小 (-)">−</button>
+        <button class="zval" id="zoom-reset" title="重置视图至 100% (Ctrl+0)">100%</button>
+        <button class="zbtn" id="zoom-in" title="放大 (+)">+</button>
+        <button class="iconbtn" id="fit" title="适应全部内容 (Shift+1)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="15" height="15"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <button class="iconbtn help-btn" id="help-btn" title="操作与快捷键说明">?</button>
+    </div>
+
+    <!-- 按需展开的快捷键说明浮层 -->
+    <div class="hint" id="hint-box" hidden>
+      <button class="hint-close" id="hint-close-btn" title="关闭">×</button>
+      <div class="hint-title">操作与快捷键</div>
+      <div class="hint-grid">
+        <span><b>框选 / 多选</b></span><span>空白拖拽框选 · <kbd>Shift</kbd>+点击加选 · <kbd>Ctrl+A</kbd> 全选</span>
+        <span><b>新建 / 编辑</b></span><span>双击空白新建便签 · 双击便签或按 <kbd>Enter</kbd> 编辑</span>
+        <span><b>画布导航</b></span><span>滚轮平移 · <kbd>Ctrl</kbd>+滚轮缩放 · <kbd>Space</kbd> 抓手平移</span>
+        <span><b>微调 / 层级</b></span><span>方向键微调（<kbd>Shift</kbd> 10px）· <kbd>]</kbd>/<kbd>[</kbd> 置顶/置底</span>
+        <span><b>编辑 / 视图</b></span><span><kbd>Ctrl+D</kbd> 复制 · <kbd>Del</kbd> 删除 · <kbd>Shift+1</kbd> 适应内容</span>
+        <span><b>图片 / 菜单</b></span><span><kbd>Ctrl+V</kbd> 粘贴或拖入图片 · 右键打开快捷菜单</span>
+      </div>
+    </div>
+
+    <!-- 右下角迷你地图 -->
     <div class="minimap" id="minimap">
       <span class="mm-title">迷你地图</span>
       <canvas id="mm"></canvas>
     </div>
 
-    <div class="hint" id="hint-box">
-      <button class="hint-close" id="hint-close-btn" title="关闭提示">×</button>
-      <b>提示</b>：双击空白新建便签 · 双击便签编辑（光标在末尾）<br>
-      滚轮或拖空白平移 · <kbd>Ctrl</kbd>+滚轮缩放 · <kbd>Space</kbd> 临时平移<br>
-      选中后拖角点缩放 / 顶部圆点旋转 · <kbd>Del</kbd> 删除 · <kbd>Ctrl+D</kbd> 复制<br>
-      连线：点起点再点终点，或从起点拖到终点 · 右键可复制/删除<br>
-      图片：点「图片」上传或 <kbd>Ctrl+V</kbd> 粘贴 · 同屏：点分享链接或输入房间号
-    </div>
     <div class="toast" id="toast"></div>
   </div>
+
+  <!-- 右键快捷菜单（区分元素与空白画布） -->
   <div class="ctx-menu" id="ctx-menu" hidden role="menu">
-    <button type="button" data-action="duplicate">复制</button>
-    <button type="button" data-action="delete" class="danger">删除</button>
+    <button type="button" data-scope="el" data-action="edit"><span>编辑文字</span><kbd>Enter</kbd></button>
+    <button type="button" data-scope="el" data-action="duplicate"><span>复制</span><kbd>Ctrl+D</kbd></button>
+    <div class="ctx-menu-sep" data-scope="el"></div>
+    <button type="button" data-scope="el" data-action="front"><span>置于顶层</span><kbd>]</kbd></button>
+    <button type="button" data-scope="el" data-action="back"><span>置于底层</span><kbd>[</kbd></button>
+    <button type="button" data-scope="el" data-action="reset-rot"><span>重置旋转</span></button>
+    <div class="ctx-menu-sep" data-scope="el"></div>
+    <button type="button" data-scope="el" data-action="delete" class="danger"><span>删除</span><kbd>Del</kbd></button>
+
+    <button type="button" data-scope="blank" data-action="new-note"><span>在此处新建便签</span></button>
+    <button type="button" data-scope="blank" data-action="select-all"><span>全选画布</span><kbd>Ctrl+A</kbd></button>
+    <div class="ctx-menu-sep" data-scope="blank"></div>
+    <button type="button" data-scope="blank" data-action="fit"><span>适应全部内容</span><kbd>Shift+1</kbd></button>
+    <button type="button" data-scope="blank" data-action="zoom-reset"><span>重置视图 100%</span><kbd>Ctrl+0</kbd></button>
   </div>
 </div>
 <script type="module" src="./js/app.js"></script>

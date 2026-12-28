@@ -3,9 +3,9 @@
  * @module renderer
  */
 
-import { state, peers, peerId, selfPeerId } from './state.js';
+import { state, peers, peerId, selfPeerId, getSelectedIds, isSelected } from './state.js';
 import { screenToWorld, worldToScreen } from './utils.js';
-import { connEndpoints, noteHandles, contentBounds } from './geometry.js';
+import { connEndpoints, noteHandles, contentBounds, selectionBounds, rectEdgePoint } from './geometry.js';
 import { decodeGifFrames } from './gif.js';
 import { bus, EVENTS } from './events.js';
 
@@ -287,7 +287,7 @@ function getSortedIds() {
 function render() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   ctx.clearRect(0, 0, state.W, state.H);
-  ctx.fillStyle = '#ffffff';
+  ctx.fillStyle = '#f8f9fc';
   ctx.fillRect(0, 0, state.W, state.H);
 
   ctx.save();
@@ -332,27 +332,46 @@ function render() {
     drawNote(el);
   }
 
-  // Draw active connection preview line (both during drag and two-click connect mode)
+  // Active connection preview line (snaps to hovered target edge if available)
   if (state.tool === 'connect' && state.connectFrom) {
     const a = state.elements[state.connectFrom];
     if (a) {
       const c = { x: a.x + a.w / 2, y: a.y + a.h / 2 };
+      const hoverTarget = state.hoverId && state.hoverId !== state.connectFrom ? state.elements[state.hoverId] : null;
+      const endPt = hoverTarget && (hoverTarget.type === 'note' || hoverTarget.type === 'image')
+        ? rectEdgePoint(hoverTarget, c)
+        : state.pointerWorld;
       ctx.strokeStyle = state.connColor || '#4c8bf5';
       ctx.lineWidth = 2 / state.view.scale;
       ctx.setLineDash([6 / state.view.scale, 5 / state.view.scale]);
       ctx.beginPath();
       ctx.moveTo(c.x, c.y);
-      ctx.lineTo(state.pointerWorld.x, state.pointerWorld.y);
+      ctx.lineTo(endPt.x, endPt.y);
       ctx.stroke();
       ctx.setLineDash([]);
     }
   }
   ctx.restore();
 
-  const sel = state.selectedId && state.elements[state.selectedId];
-  if (sel) {
-    drawSelection(sel);
+  // Subtle hover feedback (when not already selected)
+  if (state.hoverId && !isSelected(state.hoverId) && state.elements[state.hoverId]) {
+    drawHoverOutline(state.elements[state.hoverId], state.tool === 'connect');
   }
+
+  // Selection overlay (single or multi)
+  const selIds = getSelectedIds();
+  if (selIds.length === 1) {
+    const sel = state.elements[selIds[0]];
+    if (sel) drawSelection(sel);
+  } else if (selIds.length > 1) {
+    drawMultiSelection(selIds);
+  }
+
+  // Marquee selection box
+  if (state.marquee) {
+    drawMarquee(state.marquee);
+  }
+
   drawPeerCursors();
 }
 
@@ -368,7 +387,7 @@ function getGridTile() {
   const g = c.getContext('2d');
   const step = px / 5;
 
-  g.strokeStyle = '#eef0f4';
+  g.strokeStyle = '#edf0f5';
   g.lineWidth = 1;
   g.beginPath();
   for (let i = 1; i < 5; i++) {
@@ -378,7 +397,7 @@ function getGridTile() {
   }
   g.stroke();
 
-  g.strokeStyle = '#e3e6ee';
+  g.strokeStyle = '#e2e6ef';
   g.beginPath();
   g.moveTo(0, 0); g.lineTo(0, px);
   g.moveTo(0, 0); g.lineTo(px, 0);
@@ -484,8 +503,8 @@ function drawImageEl(el) {
       const frameData = gs.frames[gs.frameIndex];
       if (!gs.lastFrame || gs.lastFrame.index !== gs.frameIndex || gs.lastFrame.data !== frameData) {
         gs.lastFrame = { index: gs.frameIndex, data: frameData, imageData: new ImageData(frameData, gs.width, gs.height) };
+        fx.putImageData(gs.lastFrame.imageData, 0, 0);
       }
-      fx.putImageData(gs.lastFrame.imageData, 0, 0);
       drawSource = fc;
     } else {
       drawSource = getImageObj(el);
@@ -531,8 +550,6 @@ function drawNote(n) {
   ctx.fill();
   ctx.restore();
 
-  // Skip canvas text when the note is actively being edited in the overlaid <textarea>
-  // to prevent double-text ghosting while preserving background opacity and shadow.
   if (state.editingId === n.id) {
     ctx.restore();
     return;
@@ -547,9 +564,7 @@ function drawNote(n) {
   const pad = Math.max(10, fs * 0.6);
   const rawText = n.text || '';
   if (!rawText.trim()) {
-    // Empty notes used to look like blank coloured cards; a quiet placeholder
-    // makes the double-click-to-edit affordance discoverable.
-    ctx.globalAlpha = Math.min(0.45, (n.textOpacity ?? 72) / 160);
+    ctx.globalAlpha = Math.min(0.42, (n.textOpacity ?? 72) / 170);
     ctx.fillText('双击输入', n.x + pad, n.y + pad);
     ctx.restore();
     ctx.restore();
@@ -624,9 +639,96 @@ function drawConnection(c) {
   ctx.fill();
 }
 
+function drawHoverOutline(el, isConnectTarget) {
+  ctx.save();
+  ctx.strokeStyle = isConnectTarget ? '#4c8bf5' : 'rgba(76,139,245,.45)';
+  ctx.lineWidth = isConnectTarget ? 2 : 1.5;
+  ctx.setLineDash(isConnectTarget ? [5, 4] : []);
+
+  if (el.type === 'note' || el.type === 'image') {
+    const { pts } = noteHandles(el);
+    ctx.beginPath();
+    ctx.moveTo(pts.nw.x, pts.nw.y);
+    ctx.lineTo(pts.ne.x, pts.ne.y);
+    ctx.lineTo(pts.se.x, pts.se.y);
+    ctx.lineTo(pts.sw.x, pts.sw.y);
+    ctx.closePath();
+    ctx.stroke();
+  } else if (el.type === 'stroke' && el.points && el.points.length) {
+    const bb = getStrokeBBox(el);
+    const tl = worldToScreen(bb.x0, bb.y0, state.view);
+    const br = worldToScreen(bb.x1, bb.y1, state.view);
+    ctx.strokeRect(tl.x - 4, tl.y - 4, (br.x - tl.x) + 8, (br.y - tl.y) + 8);
+  } else if (el.type === 'connection') {
+    const e = connEndpoints(el);
+    if (e) {
+      const sa = worldToScreen(e.a.x, e.a.y, state.view);
+      const sb = worldToScreen(e.b.x, e.b.y, state.view);
+      ctx.beginPath();
+      ctx.moveTo(sa.x, sa.y);
+      ctx.lineTo(sb.x, sb.y);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawMarquee(m) {
+  const a = worldToScreen(Math.min(m.x0, m.x1), Math.min(m.y0, m.y1), state.view);
+  const b = worldToScreen(Math.max(m.x0, m.x1), Math.max(m.y0, m.y1), state.view);
+  ctx.save();
+  ctx.fillStyle = 'rgba(76, 139, 245, 0.10)';
+  ctx.strokeStyle = '#4c8bf5';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
+  ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
+  ctx.restore();
+}
+
+function drawMultiSelection(selIds) {
+  ctx.save();
+  // Individual highlights
+  ctx.strokeStyle = 'rgba(76,139,245,.65)';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([]);
+  for (const id of selIds) {
+    const el = state.elements[id];
+    if (!el) continue;
+    if (el.type === 'note' || el.type === 'image') {
+      const { pts } = noteHandles(el);
+      ctx.beginPath();
+      ctx.moveTo(pts.nw.x, pts.nw.y);
+      ctx.lineTo(pts.ne.x, pts.ne.y);
+      ctx.lineTo(pts.se.x, pts.se.y);
+      ctx.lineTo(pts.sw.x, pts.sw.y);
+      ctx.closePath();
+      ctx.stroke();
+    } else if (el.type === 'stroke' && el.points && el.points.length) {
+      const bb = getStrokeBBox(el);
+      const tl = worldToScreen(bb.x0, bb.y0, state.view);
+      const br = worldToScreen(bb.x1, bb.y1, state.view);
+      ctx.strokeRect(tl.x - 4, tl.y - 4, (br.x - tl.x) + 8, (br.y - tl.y) + 8);
+    }
+  }
+
+  // Group bounding box
+  const gb = selectionBounds(selIds);
+  if (gb) {
+    const tl = worldToScreen(gb.x0, gb.y0, state.view);
+    const br = worldToScreen(gb.x1, gb.y1, state.view);
+    const pad = 8;
+    ctx.strokeStyle = '#4c8bf5';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(tl.x - pad, tl.y - pad, (br.x - tl.x) + pad * 2, (br.y - tl.y) + pad * 2);
+  }
+  ctx.restore();
+}
+
 function drawSelection(sel) {
   if (sel.type === 'note' || sel.type === 'image') {
-    const { pts, sz, rotScreen, rotCx } = noteHandles(sel);
+    const { pts, sz, rotScreen } = noteHandles(sel);
+    ctx.save();
     ctx.strokeStyle = '#4c8bf5';
     ctx.lineWidth = 1.5;
     ctx.setLineDash([]);
@@ -639,10 +741,11 @@ function drawSelection(sel) {
     ctx.closePath();
     ctx.stroke();
 
+    // Rotation stem from top-edge midpoint (pts.n) to rotation handle — never crosses note text
     ctx.save();
-    ctx.strokeStyle = 'rgba(76,139,245,.55)';
+    ctx.strokeStyle = 'rgba(76,139,245,.65)';
     ctx.beginPath();
-    ctx.moveTo(rotCx.x, rotCx.y);
+    ctx.moveTo(pts.n.x, pts.n.y);
     ctx.lineTo(rotScreen.x, rotScreen.y);
     ctx.stroke();
     ctx.restore();
@@ -656,9 +759,13 @@ function drawSelection(sel) {
       ctx.stroke();
     }
 
+    // Crisp rotation handle circle
     ctx.beginPath();
-    ctx.arc(rotScreen.x, rotScreen.y, half + 1, 0, Math.PI * 2);
+    ctx.arc(rotScreen.x, rotScreen.y, 6, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(rotScreen.x, rotScreen.y, 2.5, 0.3, Math.PI * 1.65);
     ctx.stroke();
 
     const drag = state.drag;
@@ -668,12 +775,14 @@ function drawSelection(sel) {
       ctx.font = '12px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
       const tw = ctx.measureText(label).width;
       ctx.fillStyle = 'rgba(31,35,48,.92)';
-      ctx.fillRect(rotScreen.x + 10, rotScreen.y - 24, tw + 14, 20);
+      roundRect(ctx, rotScreen.x + 12, rotScreen.y - 24, tw + 14, 22, 6);
+      ctx.fill();
       ctx.fillStyle = '#fff';
       ctx.textBaseline = 'middle';
-      ctx.fillText(label, rotScreen.x + 17, rotScreen.y - 13);
+      ctx.fillText(label, rotScreen.x + 19, rotScreen.y - 13);
       ctx.restore();
     }
+    ctx.restore();
     return;
   }
 
