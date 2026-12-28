@@ -178,6 +178,12 @@ export function clearImageCache(id) {
   if (loadingImages.size === 0) stopImageLoadAnim();
 }
 
+/** Drop every cached <img>/GIF decode (used when switching rooms). */
+export function clearAllImageCache() {
+  for (const id of Object.keys(imageCache)) clearImageCache(id);
+  for (const id of Object.keys(gifState)) clearImageCache(id);
+}
+
 export function initRenderer() {
   canvas = document.getElementById('board');
   ctx = canvas.getContext('2d');
@@ -476,7 +482,10 @@ function drawImageEl(el) {
     const fx = gs.frameCtx;
     if (fc && fx) {
       const frameData = gs.frames[gs.frameIndex];
-      fx.putImageData(new ImageData(frameData, gs.width, gs.height), 0, 0);
+      if (!gs.lastFrame || gs.lastFrame.index !== gs.frameIndex || gs.lastFrame.data !== frameData) {
+        gs.lastFrame = { index: gs.frameIndex, data: frameData, imageData: new ImageData(frameData, gs.width, gs.height) };
+      }
+      fx.putImageData(gs.lastFrame.imageData, 0, 0);
       drawSource = fc;
     } else {
       drawSource = getImageObj(el);

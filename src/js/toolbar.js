@@ -8,6 +8,7 @@ import {
   pushUndo, upsert, removeEl, undo, redo, duplicateSelected, undoStack, redoStack,
 } from './state.js';
 import { requestRender } from './renderer.js';
+import { broadcastThrottled } from './network.js';
 import { clamp, screenToWorld, toast } from './utils.js';
 import { contentBounds } from './geometry.js';
 import { insertImageFile } from './interaction.js';
@@ -16,6 +17,30 @@ import { bus, EVENTS } from './events.js';
 const FS_MIN = 10, FS_MAX = 960, FS_LOG = Math.log(FS_MAX / FS_MIN);
 const fsToSlider = fs => Math.round(100 * Math.log(Math.max(FS_MIN, fs) / FS_MIN) / FS_LOG);
 const sliderToFs = v => Math.round(FS_MIN * Math.pow(FS_MAX / FS_MIN, v / 100));
+
+// Sliders / colour pickers: push one undo snapshot per gesture, stream throttled
+// live updates while dragging, and commit a normal upsert on change.
+function bindLiveStyleInput(el, apply) {
+  let gestureUndo = false;
+  const begin = () => { if (!gestureUndo) { pushUndo(); gestureUndo = true; } };
+  el.addEventListener('pointerdown', begin);
+  el.addEventListener('keydown', e => { if (!e.repeat) begin(); });
+  el.addEventListener('input', e => {
+    begin();
+    const sel = state.selectedId && state.elements[state.selectedId];
+    if (!sel) return;
+    if (apply(e, sel)) {
+      broadcastThrottled(sel);
+      requestRender();
+    }
+  });
+  el.addEventListener('change', e => {
+    gestureUndo = false;
+    const sel = state.selectedId && state.elements[state.selectedId];
+    if (sel && apply(e, sel)) upsert(sel);
+  });
+  el.addEventListener('blur', () => { gestureUndo = false; });
+}
 
 export function initToolbar() {
   document.getElementById('tools').addEventListener('click', e => {
@@ -69,24 +94,24 @@ export function initToolbar() {
     ps.appendChild(d);
   });
 
-  document.getElementById('pen-color').addEventListener('input', e => {
+  bindLiveStyleInput(document.getElementById('pen-color'), (e, sel) => {
     state.penColor = e.target.value;
     document.querySelectorAll('#pen-swatches .sw').forEach(x => x.classList.remove('sel'));
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'stroke') {
       sel.color = state.penColor;
-      upsert(sel);
+      return true;
     }
+    return false;
   });
 
-  document.getElementById('pen-size').addEventListener('input', e => {
+  bindLiveStyleInput(document.getElementById('pen-size'), (e, sel) => {
     state.penSize = +e.target.value;
     document.getElementById('pen-size-val').textContent = state.penSize;
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'stroke') {
       sel.width = state.penSize;
-      upsert(sel);
+      return true;
     }
+    return false;
   });
 
   // Note font size slider (log scale 10 -> 960)
@@ -94,44 +119,48 @@ export function initToolbar() {
   const fsVal = document.getElementById('note-font-size-val');
   fsSlider.value = fsToSlider(state.noteFontSize);
   fsVal.textContent = state.noteFontSize;
-  fsSlider.addEventListener('input', e => {
+  bindLiveStyleInput(fsSlider, (e, sel) => {
     const size = sliderToFs(+e.target.value);
     state.noteFontSize = size;
     fsVal.textContent = size;
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'note') {
       sel.fontSize = size;
-      upsert(sel);
+      return true;
     }
     requestRender();
+    return false;
   });
 
   // Note background opacity slider (0-100%)
   const bgOpSlider = document.getElementById('note-bg-opacity');
   const bgOpVal = document.getElementById('note-bg-opacity-val');
-  bgOpSlider.addEventListener('input', e => {
+  bgOpSlider.value = state.noteBgOpacity;
+  bgOpVal.textContent = state.noteBgOpacity;
+  bindLiveStyleInput(bgOpSlider, (e, sel) => {
     state.noteBgOpacity = +e.target.value;
     bgOpVal.textContent = state.noteBgOpacity;
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'note') {
       sel.bgOpacity = state.noteBgOpacity;
-      upsert(sel);
+      return true;
     }
     requestRender();
+    return false;
   });
 
   // Note text opacity slider (0-100%)
   const textOpSlider = document.getElementById('note-text-opacity');
   const textOpVal = document.getElementById('note-text-opacity-val');
-  textOpSlider.addEventListener('input', e => {
+  textOpSlider.value = state.noteTextOpacity;
+  textOpVal.textContent = state.noteTextOpacity;
+  bindLiveStyleInput(textOpSlider, (e, sel) => {
     state.noteTextOpacity = +e.target.value;
     textOpVal.textContent = state.noteTextOpacity;
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'note') {
       sel.textOpacity = state.noteTextOpacity;
-      upsert(sel);
+      return true;
     }
     requestRender();
+    return false;
   });
 
   // Connection color swatches (also applies to selected connection!)
@@ -156,14 +185,14 @@ export function initToolbar() {
     });
     cs.appendChild(d);
   });
-  document.getElementById('conn-color').addEventListener('input', e => {
+  bindLiveStyleInput(document.getElementById('conn-color'), (e, sel) => {
     state.connColor = e.target.value;
     document.querySelectorAll('#conn-swatches .sw').forEach(x => x.classList.remove('sel'));
-    const sel = state.selectedId && state.elements[state.selectedId];
     if (sel && sel.type === 'connection') {
       sel.color = state.connColor;
-      upsert(sel);
+      return true;
     }
+    return false;
   });
 
   // Viewport zoom controls

@@ -97,7 +97,12 @@ export function insertImageFile(file) {
         offCanvas.height = targetH;
         const offCtx = offCanvas.getContext('2d');
         offCtx.drawImage(img, 0, 0, targetW, targetH);
-        dataUrl = offCanvas.toDataURL('image/png');
+        // WebP keeps alpha but is dramatically smaller than PNG for photos/screenshots,
+        // avoiding the 5 MB localStorage quota after just 2-3 pasted images.
+        dataUrl = offCanvas.toDataURL('image/webp', 0.85);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = offCanvas.toDataURL('image/png');
+        }
       }
 
       const displayMax = 320;

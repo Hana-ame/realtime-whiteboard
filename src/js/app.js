@@ -13,7 +13,7 @@ import { initToolbar, updateZoomLabel, updateDeleteBtn, fitToContent } from './t
 setDeps(broadcast, requestRender, clearImageCache, updateDeleteBtn);
 
 function bootstrapStorage() {
-  const hashRoom = (window.location.hash.replace(/^#/, '').match(/(?:room=)?([\w.-]+)/) || [])[1] || '';
+  const hashRoom = (window.location.hash.replace(/^#/, '').match(/(?:room=)?([a-zA-Z0-9_-]+)/) || [])[1] || '';
   let storedId = '';
   try { storedId = localStorage.getItem('wb-peer-id') || ''; } catch (e) {}
 

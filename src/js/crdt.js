@@ -76,16 +76,25 @@ export function mergeConcurrentDragProps(current, incoming) {
  * @param {Object} incoming
  */
 export function applyLiveMoveGeometry(current, incoming) {
-  if (!current || !incoming) return;
-  if ((current.rev || 0) > (incoming.rev || 0)) {
-    incoming.rev = current.rev;
-  }
+  if (!current || !incoming) return false;
+  if ((incoming.rev || 0) < (current.rev || 0)) return false;
   if (incoming.x !== undefined) current.x = incoming.x;
   if (incoming.y !== undefined) current.y = incoming.y;
   if (incoming.w !== undefined) current.w = incoming.w;
   if (incoming.h !== undefined) current.h = incoming.h;
   if (incoming.rotation !== undefined) current.rotation = incoming.rotation;
   if (incoming.points !== undefined) current.points = incoming.points;
+  // Live note typing and toolbar/property gestures use the same throttled
+  // _isLiveMove channel; sync style/content fields too (stale revs are rejected above).
+  for (const k of ['text', 'color', 'fontSize', 'bgOpacity', 'textOpacity', 'width']) {
+    if (incoming[k] !== undefined) current[k] = incoming[k];
+  }
+  if ((Number(incoming.rev) || 0) > (Number(current.rev) || 0)) {
+    current.rev = Number(incoming.rev) || 0;
+    if (incoming.cid !== undefined) current.cid = incoming.cid;
+    if (incoming.updatedAt !== undefined) current.updatedAt = incoming.updatedAt;
+  }
+  return true;
 }
 
 /**

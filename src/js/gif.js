@@ -116,7 +116,7 @@ export function lzwDecode(minCodeSize, data) {
 
     for (let i = 0; i < cur.length; i++) out.push(cur[i]);
 
-    if (prev >= 0) {
+    if (prev >= 0 && nextCode < MAX_CODES) {
       const next = entry.concat([cur[0]]);
       table[nextCode] = next;
       gen[nextCode] = stamp;
@@ -220,10 +220,11 @@ export function parseGif(bytes) {
   const frames = [];
   const durations = [];
 
-  let canvas = null;      // composited RGBA, width*height*4
+  let canvas = null;      // composited RGBA, width*height*4 (allocated on first frame)
   let prevBeforeDraw = null;  // canvas as it stood before the previous frame drew
   let prevRect = null;    // {x,y,w,h} covered by the previous sub-image
   let prevDisposal = 0;
+  let prevTransparent = -1;
   let disposal = 0;
   let delay = 0;
   let transparent = -1;
@@ -235,8 +236,15 @@ export function parseGif(bytes) {
     }
     return out;
   };
-  canvas = fillBg();
 
+  const clearRectTransparent = (rect) => {
+    const x0 = Math.max(0, rect.x), y0 = Math.max(0, rect.y);
+    const x1 = Math.min(width, rect.x + rect.w), y1 = Math.min(height, rect.y + rect.h);
+    for (let y = y0; y < y1; y++) {
+      let o = (y * width + x0) * 4;
+      for (let x = x0; x < x1; x++, o += 4) { canvas[o] = 0; canvas[o + 1] = 0; canvas[o + 2] = 0; canvas[o + 3] = 0; }
+    }
+  };
   const restoreRect = (rect, src) => {
     const x0 = Math.max(0, rect.x), y0 = Math.max(0, rect.y);
     const x1 = Math.min(width, rect.x + rect.w), y1 = Math.min(height, rect.y + rect.h);
@@ -281,10 +289,14 @@ export function parseGif(bytes) {
       const indices = lzwDecode(minCode, data);
 
       // Snapshot before this frame draws: frame N's disposal 3 must be able to
-      // restore the canvas to exactly this state.
+      // restore the canvas to exactly this state. Transparent GIFs start from a
+      // transparent canvas instead of the opaque background colour.
+      if (!canvas) canvas = transparent >= 0 ? new Uint8ClampedArray(width * height * 4) : fillBg();
       const beforeDraw = canvas.slice();
-      if (prevDisposal === 2 && prevRect) fillRectBg(prevRect);
-      else if (prevDisposal === 3 && prevRect) restoreRect(prevRect, prevBeforeDraw);
+      if (prevDisposal === 2 && prevRect) {
+        if (prevTransparent >= 0) clearRectTransparent(prevRect);
+        else fillRectBg(prevRect);
+      } else if (prevDisposal === 3 && prevRect) restoreRect(prevRect, prevBeforeDraw);
 
       // Write the sub-image. Transparent indices are skipped; rows outside the
       // logical screen are dropped.
@@ -317,6 +329,7 @@ export function parseGif(bytes) {
       prevBeforeDraw = beforeDraw;
       prevRect = { x, y, w, h };
       prevDisposal = disposal;
+      prevTransparent = transparent;
       disposal = 0; delay = 0; transparent = -1;
       continue;
     }

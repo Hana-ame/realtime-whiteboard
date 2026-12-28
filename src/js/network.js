@@ -20,10 +20,10 @@
 import { Peer } from 'peerjs';
 import {
   state, peers, peerId, peerName, peerColor, persist, removeEl,
-  setPersistKey, getRoomKey, setSelfPeerId, tombstones,
+  setPersistKey, getRoomKey, setSelfPeerId, tombstones, recordTombstone, clearHistory,
 } from './state.js';
 import { uid, toast, deepCopy, BoundedSet } from './utils.js';
-import { requestRender, clearImageCache } from './renderer.js';
+import { requestRender, clearImageCache, clearAllImageCache } from './renderer.js';
 import { beats, sanitizeElement, mergeConcurrentDragProps, applyLiveMoveGeometry } from './crdt.js';
 import { bus, EVENTS } from './events.js';
 
@@ -91,7 +91,12 @@ function pruneStaleConns() {
   const now = Date.now();
   for (const id in conns) {
     if (!conns[id]._opened && now - (conns[id]._ts || now) > STALE_CONN_MS) {
+      const wasJoining = activeRoomId === id && !state.persistable;
       dropConn(id);
+      if (wasJoining) {
+        toast('连接超时，已返回个人画布');
+        recoverFromFailedJoin(id);
+      }
     }
   }
   for (const [cid, entry] of incomingChunks.entries()) {
@@ -102,33 +107,68 @@ function pruneStaleConns() {
 }
 
 /**
+ * A manual / URL join to `targetId` failed (peer-unavailable, connection error
+ * or timeout). Restore the user's own persisted canvas and persistence gate.
+ */
+function recoverFromFailedJoin(targetId) {
+  if (!targetId || activeRoomId !== targetId || state.persistable) return;
+  activeRoomId = null;
+  manualTargets.delete(targetId);
+  if (window.location.hash && roomFromHash() === targetId) {
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch (e) {
+      window.location.hash = '';
+    }
+  }
+  const myKey = 'wb-elements-v2:' + (myId || 'default');
+  setPersistKey(myKey);
+  try {
+    const raw = localStorage.getItem(myKey);
+    state.elements = raw ? (JSON.parse(raw) || {}) : {};
+  } catch (e) {
+    state.elements = {};
+  }
+  state.selectedId = null;
+  state.editingId = null;
+  state.__mut++;
+  state.persistable = true;
+  clearHistory();
+  clearAllImageCache();
+  updateNetUI();
+  updatePresence();
+  requestRender();
+}
+
+/**
  * Connect to a remote peer ID
  * @param {string} remoteId
  * @param {boolean} [manual=false] Whether initiated directly by user action
  */
 export function connectToPeer(remoteId, manual = false) {
-  if (!remoteId || remoteId === myId) return;
+  if (!remoteId || remoteId === myId) return false;
   if (!peer || !myId || !peer.open) {
     toast('网络服务尚未就绪');
-    return;
+    return false;
   }
   if (conns[remoteId] && !conns[remoteId]._opened) {
     dropConn(remoteId);
   }
-  if (conns[remoteId]) return;
+  if (conns[remoteId]) return true;
 
   let c = null;
   try {
     c = peer.connect(remoteId, { reliable: true });
   } catch (e) {
-    return;
+    return false;
   }
-  if (!c) return;
+  if (!c) return false;
   if (manual) {
     manualTargets.add(remoteId);
     activeRoomId = remoteId;
   }
   setupConn(c, true);
+  return true;
 }
 
 /**
@@ -154,8 +194,11 @@ export function leaveRoom() {
     state.elements = {};
   }
   state.selectedId = null;
+  state.editingId = null;
   state.__mut++;
   state.persistable = true;
+  clearHistory();
+  clearAllImageCache();
   persist();
   updateNetUI();
   updatePresence();
@@ -285,18 +328,24 @@ function showShareDialog(url) {
     <h3 style="margin:0 0 12px 0;font-size:16px;">分享房间链接</h3>
     <p style="margin:0 0 12px 0;font-size:13px;color:#666;">复制链接发给好友，对方打开即可加入同屏协作。</p>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px;">
-      <input type="text" id="share-url-input" value="${url}" readonly 
+      <input type="text" id="share-url-input" readonly
         style="flex:1;padding:8px 12px;border:1px solid #ddd;border-radius:6px;font-size:12px;font-family:monospace;">
       <button id="share-copy-btn" style="padding:8px 16px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:13px;white-space:nowrap;">复制链接</button>
     </div>
     <div style="display:flex;gap:8px;">
-      <button id="share-copy-id-btn" style="padding:8px 16px;background:#f0f0f0;color:#333;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px;">复制房间ID (${targetRoom})</button>
+      <button id="share-copy-id-btn" style="padding:8px 16px;background:#f0f0f0;color:#333;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px;">复制房间ID</button>
       <button id="share-close-btn" style="padding:8px 16px;background:#f0f0f0;color:#333;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px;margin-left:auto;">关闭</button>
     </div>
   `;
 
   overlay.appendChild(dialog);
   document.body.appendChild(overlay);
+
+  // Assign untrusted URL / room id through DOM properties, never innerHTML.
+  const urlInput = document.getElementById('share-url-input');
+  if (urlInput) urlInput.value = url;
+  const copyIdBtn = document.getElementById('share-copy-id-btn');
+  if (copyIdBtn) copyIdBtn.textContent = `复制房间ID (${targetRoom})`;
 
   document.getElementById('share-copy-btn').addEventListener('click', () => {
     if (navigator.clipboard) {
@@ -337,10 +386,17 @@ function bootPeer(id, retries) {
     if (err.type === 'peer-unavailable') {
       const m = String(err.message || '').match(/peer ([\w.-]+)/);
       const target = m ? m[1] : null;
-      const isManual = target ? manualTargets.has(target) : manualTargets.size > 0;
-      if (target) dropConn(target);
-      else pruneStaleConns();
-      if (isManual) toast('目标用户未在线或房间号不存在');
+      if (target) {
+        const isManual = manualTargets.has(target) || activeRoomId === target;
+        dropConn(target);
+        if (isManual) {
+          toast('目标用户未在线或房间号不存在');
+          recoverFromFailedJoin(target);
+        }
+      } else {
+        pruneStaleConns();
+        toast('目标用户未在线或房间号不存在');
+      }
       return;
     }
     if (err.type === 'unavailable-id') {
@@ -378,7 +434,16 @@ function onPeerOpen(id, fromStorage) {
   _forceSaveId = false;
 
   if (!roomFromHash()) {
-    setPersistKey('wb-elements-v2:' + id);
+    const prevKey = getRoomKey();
+    const newKey = 'wb-elements-v2:' + id;
+    setPersistKey(newKey);
+    // First visit: content drawn during the ~8s PeerJS connect window was saved
+    // under the :default key. Move it to the real room key immediately so a
+    // refresh before the next edit cannot lose it.
+    if (prevKey === 'default' && newKey !== 'wb-elements-v2:default') {
+      if (Object.keys(state.elements).length > 0) persist();
+      try { localStorage.removeItem('wb-elements-v2:default'); } catch (e) {}
+    }
   }
   const el = document.getElementById('my-id');
   if (el) {
@@ -393,7 +458,7 @@ function onPeerOpen(id, fromStorage) {
   if (target && target !== id) {
     state.persistable = false;
     activeRoomId = target;
-    joinRoomFromUrl(target);
+    if (!joinRoomFromUrl(target)) recoverFromFailedJoin(target);
   }
 }
 
@@ -401,7 +466,11 @@ function joinRoomFromUrl(targetRoomId) {
   const remoteInput = document.getElementById('remote-id');
   if (remoteInput) remoteInput.value = targetRoomId;
   toast('正在加入房间: ' + targetRoomId);
-  connectToPeer(targetRoomId, true);
+  const ok = connectToPeer(targetRoomId, true);
+  if (!ok) {
+    // connectToPeer already reported why; caller rolls back via recoverFromFailedJoin.
+  }
+  return ok;
 }
 
 export function initNetwork() {
@@ -427,9 +496,12 @@ export function initNetwork() {
       activeRoomId = newRoom;
       state.elements = {};
       state.selectedId = null;
+      state.editingId = null;
       state.__mut++;
       const newKey = 'wb-elements-v2:' + newRoom;
       setPersistKey(newKey);
+      clearHistory();
+      clearAllImageCache();
       updateNetUI();
       requestRender();
     } else if (ownHash && !state.persistable) {
@@ -443,14 +515,17 @@ export function initNetwork() {
         state.elements = {};
       }
       state.selectedId = null;
+      state.editingId = null;
       state.__mut++;
       state.persistable = true;
+      clearHistory();
+      clearAllImageCache();
       persist();
       updateNetUI();
       requestRender();
     }
     if (newRoom && newRoom !== myId && !conns[newRoom]) {
-      joinRoomFromUrl(newRoom);
+      if (!joinRoomFromUrl(newRoom)) recoverFromFailedJoin(newRoom);
     }
   };
   window.addEventListener('hashchange', _boundHashChange);
@@ -530,11 +605,23 @@ export function initNetwork() {
       if (!v) return;
       if (v === myId) { toast('不能连接自己'); return; }
       if (conns[v] && conns[v]._opened) { toast('已连接'); return; }
+      if (!peer || !myId || !peer.open) { toast('网络服务尚未就绪'); return; }
       persist();
       state.persistable = false;
       activeRoomId = v;
-      connectToPeer(v, true);
+      state.elements = {};
+      state.selectedId = null;
+      state.editingId = null;
+      state.__mut++;
+      setPersistKey('wb-elements-v2:' + v);
+      clearHistory();
+      clearAllImageCache();
+      if (!connectToPeer(v, true)) {
+        recoverFromFailedJoin(v);
+        return;
+      }
       updateNetUI();
+      requestRender();
       toast('正在连接…');
     };
     connectBtn.addEventListener('click', _boundConnectClick);
@@ -604,17 +691,23 @@ function setupConn(conn, isInitiator = false) {
 
   conn.on('close', () => {
     if (conn._detached || (conns[conn.peer] && conns[conn.peer] !== conn)) return;
+    const wasOpened = conn._opened;
     delete conns[conn.peer];
     delete peers[conn.peer];
     manualTargets.delete(conn.peer);
     updateNetUI();
     updatePresence();
     requestRender();
+    if (!wasOpened) recoverFromFailedJoin(conn.peer);
   });
 
   conn.on('error', () => {
     if (conn._detached || (conns[conn.peer] && conns[conn.peer] !== conn)) return;
-    if (!conn._opened) dropConn(conn.peer);
+    const wasOpened = conn._opened;
+    if (!wasOpened) {
+      dropConn(conn.peer);
+      recoverFromFailedJoin(conn.peer);
+    }
   });
 }
 
@@ -654,10 +747,11 @@ function handleChunk(m, conn) {
 function sendOnConn(conn, msg) {
   if (!conn || !conn.open) return;
   try {
-    // Only check size when message potentially carries heavy image/state data
+    // Serialize heavy payloads (any state sync, or an image upsert) so chunking
+    // is decided by the real serialized size, not by element count.
     const mightBeLarge =
-      (msg.t === 'upsert' && msg.el && msg.el.type === 'image' && msg.el.dataUrl && msg.el.dataUrl.length > CHUNK_THRESHOLD) ||
-      (msg.t === 'state' && msg.elements && Object.keys(msg.elements).length > 25);
+      (msg.t === 'upsert' && msg.el && msg.el.type === 'image' && msg.el.dataUrl) ||
+      msg.t === 'state';
 
     if (mightBeLarge) {
       const raw = JSON.stringify(msg);
@@ -704,17 +798,33 @@ function relay(msg, exceptId) {
   }
 }
 
+function applyRemoteTombstone(id, rev) {
+  if (!id) return;
+  const r = Math.max(1, Number(rev) || 0, tombstones.get(id) || 0);
+  tombstones.set(id, r);
+  const cur = state.elements[id];
+  if (cur && (Number(cur.rev) || 0) <= r) {
+    if (cur.type === 'image') clearImageCache(id);
+    clearThrottled(id);
+    delete state.elements[id];
+    if (state.selectedId === id) state.selectedId = null;
+    if (state.editingId === id) state.editingId = null;
+  }
+}
+
 function handleMsg(m, conn) {
   if (m.t === 'upsert') {
     const el = sanitizeElement(m.el, m.pid);
     if (!el) return;
-    if (tombstones.has(el.id)) return;
+    const delRev = tombstones.get(el.id) || 0;
+    if (delRev > 0 && (el.rev || 0) <= delRev) return;
     const cur = state.elements[el.id];
 
     // If local user is dragging this exact element, accept concurrent style/text
     // updates while preserving local drag coordinates
     if (state.drag && state.drag.id === el.id) {
       if (mergeConcurrentDragProps(cur, el)) {
+        if (delRev > 0 && (el.rev || 0) > delRev) tombstones.delete(el.id);
         persist();
         requestRender();
       }
@@ -728,32 +838,33 @@ function handleMsg(m, conn) {
 
     if (!cur || el._isLiveMove || beats(el, cur)) {
       if (el._isLiveMove && cur) {
-        applyLiveMoveGeometry(cur, el);
+        if (!applyLiveMoveGeometry(cur, el)) return;
       } else {
         state.__mut++;
         state.elements[el.id] = el;
       }
+      if (delRev > 0) tombstones.delete(el.id);
       if (!el._isLiveMove) persist();
       bus.emit(EVENTS.SELECTION_CHANGED, state.selectedId);
       requestRender();
     }
   } else if (m.t === 'delete') {
     if (m.id) {
-      tombstones.add(m.id);
+      recordTombstone(m.id, m.rev || 0);
       if (state.elements[m.id]) {
         clearThrottled(m.id);
         removeEl(m.id, false);
+        persist();
+        requestRender();
       }
     }
   } else if (m.t === 'state') {
     if (Array.isArray(m.tombstones)) {
-      for (const tid of m.tombstones) {
-        if (typeof tid === 'string' && tid) {
-          tombstones.add(tid);
-          if (state.elements[tid]) {
-            if (state.elements[tid].type === 'image') clearImageCache(tid);
-            delete state.elements[tid];
-          }
+      for (const t of m.tombstones) {
+        if (Array.isArray(t) && typeof t[0] === 'string' && t[0]) {
+          applyRemoteTombstone(t[0], t[1]);
+        } else if (typeof t === 'string' && t) {
+          applyRemoteTombstone(t, 1);
         }
       }
     }
@@ -772,12 +883,14 @@ function handleMsg(m, conn) {
         }
       }
       for (const id in incoming) {
-        if (tombstones.has(id)) continue;
         const el = sanitizeElement(incoming[id], m.pid);
         if (!el) continue;
+        const delRev = tombstones.get(id) || 0;
+        if (delRev > 0 && (el.rev || 0) <= delRev) continue;
         const cur = state.elements[id];
         if (!cur || beats(el, cur)) {
           state.elements[id] = el;
+          if (delRev > 0) tombstones.delete(id);
         }
       }
       if (dragId && dragPos && state.elements[dragId]) {
@@ -787,11 +900,15 @@ function handleMsg(m, conn) {
       }
     } else {
       for (const id in m.elements) {
-        if (tombstones.has(id)) continue;
         const el = sanitizeElement(m.elements[id], m.pid);
         if (!el) continue;
+        const delRev = tombstones.get(id) || 0;
+        if (delRev > 0 && (el.rev || 0) <= delRev) continue;
         const cur = state.elements[id];
-        if (!cur || beats(el, cur)) state.elements[id] = el;
+        if (!cur || beats(el, cur)) {
+          state.elements[id] = el;
+          if (delRev > 0) tombstones.delete(id);
+        }
       }
     }
     state.__mut++;

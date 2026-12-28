@@ -45,8 +45,38 @@ export const peerName = '用户' + peerId.slice(0, 3).toUpperCase();
 export const peerColor = hslColor(peerId);
 export const peers = {};
 
-// Deleted element IDs (tombstones) prevent stale snapshots from resurrecting deleted elements
-export const tombstones = new Set();
+// Versioned tombstones (id -> deleted rev, at least 1) prevent stale snapshots
+// from resurrecting deleted elements, while still allowing an explicit upsert
+// with a higher rev (e.g. undo after delete) to restore them. Mirrors room-go/store.go.
+export const tombstones = new Map();
+
+/**
+ * Record a deletion tombstone, keeping the highest known revision.
+ * @param {string} id
+ * @param {number} [rev]
+ * @returns {number} the tombstone revision stored
+ */
+export function recordTombstone(id, rev = 0) {
+  if (!id) return 0;
+  const r = Math.max(
+    1,
+    Number(rev) || 0,
+    Number(state.elements[id]?.rev) || 0,
+    tombstones.get(id) || 0
+  );
+  tombstones.set(id, r);
+  return r;
+}
+
+/**
+ * Clear undo/redo history and tombstones (used when switching rooms).
+ */
+export function clearHistory() {
+  undoStack.length = 0;
+  redoStack.length = 0;
+  tombstones.clear();
+  notifyHistory();
+}
 
 // Room-scoped localStorage persistence key
 export let persistKey = 'wb-elements-v2:default';
@@ -131,7 +161,11 @@ export function persist() {
   if (!state.persistable) return;
   try {
     localStorage.setItem(persistKey, JSON.stringify(state.elements));
-  } catch (e) {}
+  } catch (e) {
+    if (e && (e.name === 'QuotaExceededError' || e.code === 22 || e.code === 1014)) {
+      toast('本地存储空间不足，当前更改未能保存');
+    }
+  }
 }
 
 /**
@@ -153,7 +187,8 @@ function broadcastHistoryDelta(before, restored) {
   if (!_broadcastFn && !bus._listeners.has(EVENTS.NET_BROADCAST)) return;
   const { upserts, deletes } = computeStateDiff(before, restored, selfPeerId || '');
   for (const id of deletes) {
-    notifyBroadcast({ t: 'delete', id });
+    const rev = recordTombstone(id, before[id]?.rev || 0);
+    notifyBroadcast({ t: 'delete', id, rev });
   }
   for (const el of upserts) {
     notifyBroadcast({ t: 'upsert', el });
@@ -169,10 +204,14 @@ export function undo() {
   const before = state.elements;
   const restored = undoStack.pop();
 
-  for (const id in restored) tombstones.delete(id);
+  for (const id in restored) {
+    const delRev = tombstones.get(id) || 0;
+    if (delRev > 0 && (restored[id].rev || 0) <= delRev) restored[id].rev = delRev;
+    tombstones.delete(id);
+  }
   for (const id in before) {
     if (!Object.prototype.hasOwnProperty.call(restored, id)) {
-      tombstones.add(id);
+      recordTombstone(id, before[id]?.rev || 0);
       if (before[id]?.type === 'image') notifyClearImageCache(id);
     }
   }
@@ -197,10 +236,14 @@ export function redo() {
   const before = state.elements;
   const restored = redoStack.pop();
 
-  for (const id in restored) tombstones.delete(id);
+  for (const id in restored) {
+    const delRev = tombstones.get(id) || 0;
+    if (delRev > 0 && (restored[id].rev || 0) <= delRev) restored[id].rev = delRev;
+    tombstones.delete(id);
+  }
   for (const id in before) {
     if (!Object.prototype.hasOwnProperty.call(restored, id)) {
-      tombstones.add(id);
+      recordTombstone(id, before[id]?.rev || 0);
       if (before[id]?.type === 'image') notifyClearImageCache(id);
     }
   }
@@ -249,10 +292,9 @@ export function bringToFront(id) {
     const z = state.elements[k].z || 0;
     if (z > maxZ) maxZ = z;
   }
-  if ((el.z || 0) === maxZ && Object.keys(state.elements).filter(k => (state.elements[k].z || 0) === maxZ).length <= 1) {
+  if (el.z === maxZ && Object.keys(state.elements).filter(k => (state.elements[k].z || 0) === maxZ).length <= 1) {
     return;
   }
-  if (el.z === maxZ) return;
   el.z = maxZ + 1;
   upsert(el, true);
 }
@@ -268,7 +310,7 @@ export function removeEl(id, doBroadcast = true) {
   if (el.type === 'image') notifyClearImageCache(id);
   delete state.elements[id];
   if (state.selectedId === id) state.selectedId = null;
-  tombstones.add(id);
+  const delRev = recordTombstone(id, el.rev || 0);
 
   const linkedConnections = [];
   for (const key in state.elements) {
@@ -278,14 +320,15 @@ export function removeEl(id, doBroadcast = true) {
     }
   }
   for (const connId of linkedConnections) {
+    const connEl = state.elements[connId];
     delete state.elements[connId];
-    tombstones.add(connId);
-    if (doBroadcast) notifyBroadcast({ t: 'delete', id: connId });
+    const connRev = recordTombstone(connId, connEl?.rev || 0);
+    if (doBroadcast) notifyBroadcast({ t: 'delete', id: connId, rev: connRev });
   }
 
   state.__mut++;
   persist();
-  if (doBroadcast) notifyBroadcast({ t: 'delete', id });
+  if (doBroadcast) notifyBroadcast({ t: 'delete', id, rev: delRev });
   bus.emit(EVENTS.ELEMENT_REMOVED, id);
   notifySelection();
   notifyRender();
