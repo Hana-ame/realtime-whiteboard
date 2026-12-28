@@ -16,6 +16,7 @@
 export const BOARD_KEY_PREFIX = 'wb-elements-v2:';
 export const OWN_BOARD_KEY = 'wb-peer-id';
 export const MY_BOARDS_KEY = 'wb-my-boards';
+export const OPEN_TABS_KEY = 'wb-open-tabs';
 const BOARD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -115,6 +116,71 @@ export function addMyBoard(id) {
   if (list.includes(id)) return;
   list.push(id);
   try { localStorage.setItem(MY_BOARDS_KEY, JSON.stringify(list)); } catch (_) {}
+}
+
+/* ── Open board tabs ──────────────────────────────────────────────────────
+ * The tab strip is browser-like: it records which boards are currently open
+ * as tabs, in order. The own board is pinned first and cannot be closed.
+ * Closing a tab removes it from this list only — the local snapshot and the
+ * "my boards" entry stay, so the board can be reopened from the address bar
+ * list or by entering its UUID again.
+ */
+
+/** @returns {string[]} */
+export function getOpenTabIds() {
+  try {
+    const raw = localStorage.getItem(OPEN_TABS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return [...new Set(arr.filter(isValidBoardId))];
+  } catch (_) {
+    return [];
+  }
+}
+
+/** @param {string[]} ids */
+export function setOpenTabIds(ids) {
+  const clean = [...new Set((Array.isArray(ids) ? ids : []).filter(isValidBoardId))];
+  try { localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(clean)); } catch (_) {}
+  return clean;
+}
+
+export function addOpenTab(id) {
+  if (!isValidBoardId(id)) return getOpenTabIds();
+  const tabs = getOpenTabIds();
+  if (!tabs.includes(id)) {
+    tabs.push(id);
+    return setOpenTabIds(tabs);
+  }
+  return tabs;
+}
+
+export function removeOpenTab(id) {
+  return setOpenTabIds(getOpenTabIds().filter(x => x !== id));
+}
+
+/**
+ * Initialize the open-tab list for a page load: the own board stays pinned
+ * first, the current board is always included, and on the very first run of
+ * the feature (no `wb-open-tabs` key yet) every local board already saved on
+ * this device is adopted as a tab so nothing disappears after the upgrade.
+ * @param {string} ownId
+ * @param {string} [currentId]
+ * @returns {string[]}
+ */
+export function ensureOpenTabs(ownId, currentId) {
+  let raw = null;
+  try { raw = localStorage.getItem(OPEN_TABS_KEY); } catch (_) {}
+  let tabs;
+  if (raw == null) {
+    tabs = listLocalBoards(ownId).map(b => b.id);
+  } else {
+    tabs = getOpenTabIds();
+  }
+  if (isValidBoardId(ownId)) tabs = [ownId, ...tabs.filter(id => id !== ownId)];
+  if (isValidBoardId(currentId) && !tabs.includes(currentId)) tabs.push(currentId);
+  return setOpenTabIds(tabs);
 }
 
 /** Board UUID encoded in the URL hash, or '' when the hash is absent/invalid. */

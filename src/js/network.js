@@ -29,7 +29,7 @@ import {
 import {
   uuidv4, normalizeBoardInput, getOwnBoardId, getHashBoardId, setHashBoardId,
   boardStorageKey, readBoard, listLocalBoards, migrateLegacyBoard, boardShareUrl,
-  isMyBoard, addMyBoard,
+  isMyBoard, addMyBoard, addOpenTab, removeOpenTab, getOpenTabIds, ensureOpenTabs,
 } from './boards.js';
 import { uid, toast, deepCopy, BoundedSet } from './utils.js';
 import { requestRender, clearImageCache, clearAllImageCache } from './renderer.js';
@@ -281,6 +281,7 @@ export function switchBoard(rawId) {
   // 3) Route local storage to the new board and load (or create) its snapshot.
   currentBoardId = nextId;
   hosting = isMyBoard(nextId, ownBoardId);
+  addOpenTab(nextId); // opening a board (new, visited or restored) shows it as a tab
   setPersistKey(boardStorageKey(nextId));
   state.persistable = true;
   const stored = readBoard(nextId);
@@ -359,6 +360,96 @@ function updateAddressBar(force = false) {
     if (force || document.activeElement !== input) input.value = currentBoardId || '';
   }
   refreshBoardList();
+  refreshBoardTabs();
+}
+
+/**
+ * Close a board tab. The own board tab is pinned. Closing any other tab only
+ * removes it from the tab strip — its local snapshot stays on disk and can be
+ * reopened from the address-bar list or by visiting its UUID again. Closing
+ * the active tab moves to the neighbour on the right (or left / own board).
+ * @param {string} id
+ */
+function closeBoardTab(id) {
+  if (!id || id === ownBoardId) return;
+  const before = getOpenTabIds();
+  const idx = before.indexOf(id);
+  const remaining = removeOpenTab(id);
+  if (id === currentBoardId) {
+    const nextIdx = Math.min(idx < 0 ? 0 : idx, Math.max(0, remaining.length - 1));
+    const target = remaining[nextIdx] || ownBoardId;
+    if (target && target !== currentBoardId) {
+      navigateToBoard(target);
+      return;
+    }
+  }
+  refreshBoardTabs();
+}
+
+/**
+ * Render the UUID tab strip under the topbar: one compact tab per open local
+ * board, labelled with the short UUID (full UUID + board kind + element count
+ * in the tooltip). Own board is pinned first, non-own tabs have a × close
+ * button, and the active board is highlighted.
+ */
+function refreshBoardTabs() {
+  const el = document.getElementById('board-tabs');
+  if (!el) return;
+  const tabs = ownBoardId ? ensureOpenTabs(ownBoardId, currentBoardId) : getOpenTabIds();
+  el.innerHTML = '';
+  for (const id of tabs) {
+    const own = id === ownBoardId;
+    const mine = isMyBoard(id, ownBoardId);
+    const active = id === currentBoardId;
+    const tab = document.createElement('div');
+    tab.className = 'board-tab' + (active ? ' active' : '') + (own ? ' own' : '');
+    tab.dataset.boardId = id;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    tab.tabIndex = 0;
+    const snap = readBoard(id);
+    const count = snap ? Object.keys(snap).length : 0;
+    tab.title = (own ? '我的画板' : mine ? '本地画板' : '访客画板') + ' · ' + id + ' · ' + count + ' 个元素';
+
+    const dot = document.createElement('span');
+    dot.className = 'board-tab-dot';
+    tab.appendChild(dot);
+
+    const label = document.createElement('span');
+    label.className = 'board-tab-label';
+    label.textContent = id.slice(0, 8);
+    tab.appendChild(label);
+
+    const activate = () => { if (id !== currentBoardId) navigateToBoard(id); };
+    tab.addEventListener('click', activate);
+    tab.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (e.preventDefault) e.preventDefault();
+        activate();
+      }
+    });
+
+    if (!own) {
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'board-tab-close';
+      close.textContent = '×';
+      close.title = '关闭标签页（本地画板保留）';
+      close.setAttribute('aria-label', '关闭标签页 ' + id.slice(0, 8));
+      close.addEventListener('click', e => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        closeBoardTab(id);
+      });
+      tab.appendChild(close);
+    }
+    el.appendChild(tab);
+  }
+  try {
+    const activeTab = typeof el.querySelector === 'function' ? el.querySelector('.board-tab.active') : null;
+    if (activeTab && typeof activeTab.scrollIntoView === 'function') {
+      activeTab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    }
+  } catch (_) {}
 }
 
 function bindBoardAddressUI() {
@@ -429,6 +520,7 @@ export function initNetwork() {
   setPersistKey(boardStorageKey(currentBoardId));
   state.persistable = true;
   if (hosting) migrateLegacyBoard(ownBoardId);
+  ensureOpenTabs(ownBoardId, currentBoardId);
 
   updateAddressBar(true);
 

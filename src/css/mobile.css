@@ -36,6 +36,19 @@
     height: 22px;
   }
 
+  .board-tabs {
+    height: 32px;
+    padding: 0 8px;
+    gap: 5px;
+  }
+
+  .board-tab {
+    height: 24px;
+    padding: 0 5px 0 8px;
+    font-size: 11px;
+    gap: 5px;
+  }
+
   .tools-dock {
     bottom: 12px;
     padding: 5px;

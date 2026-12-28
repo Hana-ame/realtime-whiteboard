@@ -30,7 +30,11 @@ function makeEl(id) {
     id,
     tagName: 'DIV',
     textContent: '',
-    innerHTML: '',
+    get innerHTML() { return this._innerHTML || ''; },
+    set innerHTML(v) {
+      this._innerHTML = String(v);
+      if (this._innerHTML === '' && Array.isArray(this.children)) this.children.length = 0;
+    },
     value: '',
     className: '',
     title: '',
