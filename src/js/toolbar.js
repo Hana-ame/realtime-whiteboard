@@ -8,7 +8,7 @@ import {
   pushUndo, upsert, removeEl, undo, redo, duplicateSelected, undoStack, redoStack,
 } from './state.js';
 import { requestRender } from './renderer.js';
-import { broadcastThrottled } from './network.js';
+import { broadcastThrottled, clearThrottled } from './network.js';
 import { clamp, screenToWorld, toast } from './utils.js';
 import { contentBounds } from './geometry.js';
 import { insertImageFile } from './interaction.js';
@@ -18,26 +18,38 @@ const FS_MIN = 10, FS_MAX = 960, FS_LOG = Math.log(FS_MAX / FS_MIN);
 const fsToSlider = fs => Math.round(100 * Math.log(Math.max(FS_MIN, fs) / FS_MIN) / FS_LOG);
 const sliderToFs = v => Math.round(FS_MIN * Math.pow(FS_MAX / FS_MIN, v / 100));
 
-// Sliders / colour pickers: push one undo snapshot per gesture, stream throttled
-// live updates while dragging, and commit a normal upsert on change.
-function bindLiveStyleInput(el, apply) {
+// Sliders / colour pickers: always update tool defaults even when nothing is
+// selected; when a matching element is selected, push one undo snapshot per
+// gesture, stream throttled live updates while dragging, and commit on change.
+function bindLiveStyleInput(el, targetType, apply) {
   let gestureUndo = false;
-  const begin = () => { if (!gestureUndo) { pushUndo(); gestureUndo = true; } };
+  const matchingSel = () => {
+    const sel = state.selectedId && state.elements[state.selectedId];
+    return sel && sel.type === targetType ? sel : null;
+  };
+  const begin = () => {
+    if (!gestureUndo && matchingSel()) {
+      pushUndo();
+      gestureUndo = true;
+    }
+  };
   el.addEventListener('pointerdown', begin);
   el.addEventListener('keydown', e => { if (!e.repeat) begin(); });
   el.addEventListener('input', e => {
-    begin();
-    const sel = state.selectedId && state.elements[state.selectedId];
-    if (!sel) return;
-    if (apply(e, sel)) {
+    const sel = matchingSel();
+    if (sel) begin();
+    if (apply(e, sel) && sel) {
       broadcastThrottled(sel);
       requestRender();
     }
   });
   el.addEventListener('change', e => {
     gestureUndo = false;
-    const sel = state.selectedId && state.elements[state.selectedId];
-    if (sel && apply(e, sel)) upsert(sel);
+    const sel = matchingSel();
+    if (apply(e, sel) && sel) {
+      clearThrottled(sel.id);
+      upsert(sel);
+    }
   });
   el.addEventListener('blur', () => { gestureUndo = false; });
 }
@@ -94,7 +106,7 @@ export function initToolbar() {
     ps.appendChild(d);
   });
 
-  bindLiveStyleInput(document.getElementById('pen-color'), (e, sel) => {
+  bindLiveStyleInput(document.getElementById('pen-color'), 'stroke', (e, sel) => {
     state.penColor = e.target.value;
     document.querySelectorAll('#pen-swatches .sw').forEach(x => x.classList.remove('sel'));
     if (sel && sel.type === 'stroke') {
@@ -104,7 +116,7 @@ export function initToolbar() {
     return false;
   });
 
-  bindLiveStyleInput(document.getElementById('pen-size'), (e, sel) => {
+  bindLiveStyleInput(document.getElementById('pen-size'), 'stroke', (e, sel) => {
     state.penSize = +e.target.value;
     document.getElementById('pen-size-val').textContent = state.penSize;
     if (sel && sel.type === 'stroke') {
@@ -119,7 +131,7 @@ export function initToolbar() {
   const fsVal = document.getElementById('note-font-size-val');
   fsSlider.value = fsToSlider(state.noteFontSize);
   fsVal.textContent = state.noteFontSize;
-  bindLiveStyleInput(fsSlider, (e, sel) => {
+  bindLiveStyleInput(fsSlider, 'note', (e, sel) => {
     const size = sliderToFs(+e.target.value);
     state.noteFontSize = size;
     fsVal.textContent = size;
@@ -136,7 +148,7 @@ export function initToolbar() {
   const bgOpVal = document.getElementById('note-bg-opacity-val');
   bgOpSlider.value = state.noteBgOpacity;
   bgOpVal.textContent = state.noteBgOpacity;
-  bindLiveStyleInput(bgOpSlider, (e, sel) => {
+  bindLiveStyleInput(bgOpSlider, 'note', (e, sel) => {
     state.noteBgOpacity = +e.target.value;
     bgOpVal.textContent = state.noteBgOpacity;
     if (sel && sel.type === 'note') {
@@ -152,7 +164,7 @@ export function initToolbar() {
   const textOpVal = document.getElementById('note-text-opacity-val');
   textOpSlider.value = state.noteTextOpacity;
   textOpVal.textContent = state.noteTextOpacity;
-  bindLiveStyleInput(textOpSlider, (e, sel) => {
+  bindLiveStyleInput(textOpSlider, 'note', (e, sel) => {
     state.noteTextOpacity = +e.target.value;
     textOpVal.textContent = state.noteTextOpacity;
     if (sel && sel.type === 'note') {
@@ -185,7 +197,7 @@ export function initToolbar() {
     });
     cs.appendChild(d);
   });
-  bindLiveStyleInput(document.getElementById('conn-color'), (e, sel) => {
+  bindLiveStyleInput(document.getElementById('conn-color'), 'connection', (e, sel) => {
     state.connColor = e.target.value;
     document.querySelectorAll('#conn-swatches .sw').forEach(x => x.classList.remove('sel'));
     if (sel && sel.type === 'connection') {

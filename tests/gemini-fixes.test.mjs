@@ -236,6 +236,32 @@ test('stale _isLiveMove rejected and live text/style updates applied', () => {
   state.elements = {};
 });
 
+test('toolbar sliders update tool defaults even without a selected element', async () => {
+  const { initToolbar } = await import('../src/js/toolbar.js');
+  resetState();
+  state.persistable = false;
+  state.selectedId = null;
+  state.penSize = 4;
+  state.noteFontSize = 16;
+  for (const id of ['ctx-note', 'ctx-pen', 'ctx-connect', 'ctx-bar']) {
+    shim.dom.getElementById(id).classList = { toggle() {}, add() {}, remove() {} };
+  }
+  initToolbar();
+
+  const penSize = shim.dom.getElementById('pen-size');
+  const penInputs = penSize._listeners.get('input');
+  penInputs[penInputs.length - 1]({ target: { value: '12' } });
+  assert.equal(state.penSize, 12, 'pen size updated with no selection');
+  assert.equal(shim.dom.getElementById('pen-size-val').textContent, 12);
+
+  const fs = shim.dom.getElementById('note-font-size');
+  const fsInputs = fs._listeners.get('input');
+  fsInputs[fsInputs.length - 1]({ target: { value: '50' } });
+  assert.notEqual(state.noteFontSize, 16, 'note font size updated with no selection');
+  assert.equal(shim.dom.getElementById('note-font-size-val').textContent, state.noteFontSize);
+  state.persistable = true;
+});
+
 test('applyLiveMoveGeometry advances rev for a newer live packet and rejects stale ones', () => {
   const cur = { id: 'A', type: 'note', x: 0, y: 0, rev: 5, text: 'old' };
   assert.equal(applyLiveMoveGeometry(cur, { x: 10, y: 20, text: 'new', rev: 6 }), true);
