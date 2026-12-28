@@ -6,9 +6,9 @@ A real-time collaborative whiteboard application built with HTML5 Canvas, WebRTC
 
 ## Features
 - **Infinite Canvas**: Smooth panning, cursor-anchored zooming, viewport culling, and interactive minimap
-- **Intuitive Controls**: Wheel/two-finger scroll pans, `Ctrl/Cmd+wheel` (or pinch) zooms around the pointer, double-click blank canvas creates a note, double-click a note edits with the caret at the end, and right-click opens a Copy/Delete menu instead of deleting immediately
+- **Intuitive Controls & Multi-Select**: Wheel/two-finger scroll pans, `Ctrl/Cmd+wheel` (or pinch) zooms around the pointer; Select mode drags a marquee on blank canvas, `Shift+Click` adds/removes selection, `Ctrl+A` selects all, and selected groups can be moved, duplicated (`Ctrl+D`), deleted (`Del`), nudged with arrows (`Shift` = 10px) or re-layered (`]` / `[`) in one undo step. Double-click blank canvas creates a note; right-click opens context menus for elements or blank canvas
 - **Rich Elements**: Sticky notes (customizable font size, background/text opacity, rotation), freehand strokes (with RDP point simplification), rotation-aware directional connections, and images/animated GIFs (pure-JS frame decoder)
-- **Context-Aware Property Bar**: Automatically surfaces style controls when selecting any existing note, stroke, or connection
+- **Floating HUD Layout**: 48px collaboration topbar, bottom-center tool dock (Select / Hand | Note / Pen / Connect / Image), top-center context property pill (shows `已选 N 项` for multi-selection, fades out when empty), bottom-left zoom capsule with collapsible `?` shortcut help, and bottom-right minimap
 - **Collaborative Undo / Redo & Duplication**: Incremental CRDT delta propagation on `Ctrl+Z` / `Ctrl+Y` and one-click element duplication (`Ctrl+D`)
 - **Resilient P2P & Room Sync**:
   - Deterministic `(rev, cid)` LWW-Element-Set conflict resolution and tombstone sync
