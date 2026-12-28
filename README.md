@@ -2,6 +2,8 @@
 
 A real-time collaborative whiteboard application built with HTML5 Canvas, WebRTC (PeerJS), and an optional headless Go room daemon.
 
+**Live demo (GitHub Pages):** https://hana-ame.github.io/realtime-whiteboard/
+
 ## Features
 - **Infinite Canvas**: Smooth panning, cursor-anchored zooming, viewport culling, and interactive minimap
 - **Rich Elements**: Sticky notes (customizable font size, background/text opacity, rotation), freehand strokes (with RDP point simplification), rotation-aware directional connections, and images/animated GIFs (pure-JS frame decoder)
@@ -49,3 +51,9 @@ A real-time collaborative whiteboard application built with HTML5 Canvas, WebRTC
    ```bash
    npm run build
    ```
+
+## Deployment
+
+- Pushing to `master` (or running the **Deploy GitHub Pages** workflow manually) builds the app in GitHub Actions (`npm ci`, `npm test`, `npm run build`) and force-publishes the static `dist/` output to the `gh-pages` branch.
+- GitHub Pages serves https://hana-ame.github.io/realtime-whiteboard/ from the root of `gh-pages`.
+- The Go room server is built and released separately by `.github/workflows/release-room.yml`.

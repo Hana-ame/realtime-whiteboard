@@ -25,7 +25,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +34,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 function runPeer(spec) {
   const r = spawnSync(
     process.execPath,
-    ['--import', resolve(HERE, 'setup.mjs'), resolve(HERE, 'rev-tie-peer.mjs'), JSON.stringify(spec)],
+    ['--import', pathToFileURL(resolve(HERE, 'setup.mjs')).href, resolve(HERE, 'rev-tie-peer.mjs'), JSON.stringify(spec)],
     { encoding: 'utf8', cwd: resolve(HERE, '..') }
   );
   assert.equal(r.status, 0,
