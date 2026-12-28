@@ -35,7 +35,7 @@ broadcast and a 5 s `pruneStaleConns()` sweep that would pin the event loop open
 `document.getElementById()` always returns a recording stub rather than `null`, so
 the few `getElementById(...).addEventListener(...)` calls in `initNetwork()` that
 have no null-guard cannot throw, and assertions can read what the UI code painted,
-e.g. `shim.dom.getElementById('net-count').textContent`.
+e.g. `shim.dom.getElementById('board-address').value`.
 
 ## Mock fidelity
 

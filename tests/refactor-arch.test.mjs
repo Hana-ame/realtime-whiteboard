@@ -16,7 +16,7 @@ import {
   state, pushUndo, upsert, undo, redo, duplicateSelected, resetState, setDeps,
 } from '../src/js/state.js';
 import {
-  initNetwork, connectToPeer, leaveRoom, broadcast, getNetworkState,
+  initNetwork, connectToPeer, switchBoard, broadcast, getNetworkState,
 } from '../src/js/network.js';
 
 test('EventBus supports subscribe, once, unsubscribe, and fault isolation', () => {
@@ -184,8 +184,9 @@ test('Collaborative undo/redo broadcasts incremental upsert/delete deltas to pee
   assert.ok(conn._sent.some(m => m.t === 'upsert' && m.el && m.el.id === 'N1'), 'redo broadcasted upsert for N1');
 });
 
-test('leaveRoom() disconnects from foreign room and restores personal board', () => {
+test('switchBoard() tears down the peer graph and swaps to the target UUID board snapshot', () => {
   localStorage.clear();
+  shim.window.location.hash = '';
   localStorage.setItem('wb-peer-id', 'my-own-id');
   localStorage.setItem(
     'wb-elements-v2:my-own-id',
@@ -193,22 +194,35 @@ test('leaveRoom() disconnects from foreign room and restores personal board', ()
   );
 
   initNetwork();
+  state.elements = JSON.parse(localStorage.getItem('wb-elements-v2:my-own-id'));
   const p = MockPeer.instances.at(-1);
   p.emit('open', 'my-own-id');
+  assert.equal(getNetworkState().hosting, true);
 
-  // Join foreign room
-  state.persistable = false;
+  // Visit a foreign UUID board: old mesh is torn down, guest peer starts, board snapshot is empty.
+  switchBoard('foreign-room');
+  let st = getNetworkState();
+  assert.equal(st.boardId, 'foreign-room');
+  assert.equal(st.hosting, false);
+  assert.deepEqual(state.elements, {}, 'fresh local board for the visited UUID');
+  assert.equal(st.connectedPeers.length, 0, 'old peer graph dropped');
+  assert.equal(p.destroyed, true, 'previous hosting peer destroyed');
+
+  const guestPeer = MockPeer.instances.at(-1);
+  assert.match(guestPeer.id, /^g-/);
+  guestPeer.emit('open', guestPeer.id);
+  assert.equal(guestPeer._conns.at(-1).peer, 'foreign-room', 'guest dials the board UUID host');
   state.elements = { FOREIGN: { id: 'FOREIGN', type: 'note', x: 0, y: 0, w: 50, h: 50 } };
-  connectToPeer('foreign-room', true);
-  p._conns.at(-1).emit('open');
 
-  // Now leave room
-  leaveRoom();
-
-  assert.equal(state.persistable, true, 'persistable restored to true');
-  assert.ok(state.elements.OWN, 'personal board element restored from localStorage');
-  assert.equal(state.elements.FOREIGN, undefined, 'foreign element cleared');
-  assert.equal(getNetworkState().connectedPeers.length, 0, 'all foreign connections closed');
+  // Return to own UUID: own snapshot restored, foreign board stays in its own key.
+  switchBoard('my-own-id');
+  st = getNetworkState();
+  assert.equal(st.hosting, true, 'own board hosted again');
+  assert.ok(state.elements.OWN, 'own board element restored from its UUID snapshot');
+  assert.equal(state.elements.FOREIGN, undefined, 'foreign element not mixed into own board');
+  assert.equal(st.connectedPeers.length, 0, 'foreign connections closed');
+  assert.ok(JSON.parse(localStorage.getItem('wb-elements-v2:foreign-room')).FOREIGN,
+    'foreign board snapshot persisted under its own UUID key');
 });
 
 test('duplicateSelected() clones the selected element with an offset', () => {

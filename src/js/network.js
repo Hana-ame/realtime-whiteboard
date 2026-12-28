@@ -1,27 +1,36 @@
 /**
- * PeerJS WebRTC P2P Mesh & Room Synchronization Layer
+ * PeerJS WebRTC P2P Mesh & UUID-Board Synchronization Layer
  *
- * Improvements in refactored network layer:
- * 1. Connection lifecycle guard: prevents stale/replaced connection `close`/`error`
- *    events from evicting an active replacement connection in `conns[peerId]`.
- * 2. Sliding-window deduplication (`BoundedSet`): replaces abrupt `seen.clear()`
- *    wipes with FIFO eviction so in-flight mesh relays never echo.
- * 3. Transparent large-payload chunking (`CHUNK_THRESHOLD = 48 KB`): splits
- *    oversized messages (e.g., high-res images or large snapshots) into chunks
- *    and reassembles them with TTL cleanup, while keeping standard messages
- *    unwrapped on the wire.
- * 4. CRDT & Tombstone synchronization: delegates conflict resolution to `crdt.js`
- *    and exchanges tombstones during `fullSync` so deleted items never resurrect.
- * 5. Clean room lifecycle (`joinRoom`, `leaveRoom`): allows users to leave a
- *    foreign room and return to their own persisted board with one click.
+ * Board addressing model:
+ *   - Every board is a UUID. The URL hash is `#<uuid>`; localStorage keeps one
+ *     snapshot per UUID (`wb-elements-v2:<uuid>`), so one browser can keep many
+ *     local boards.
+ *   - The user's own UUID is this browser's home board. Opening it hosts the
+ *     PeerJS peer under that exact id, so others can visit it by typing the
+ *     UUID in their address bar (or opening the share URL).
+ *   - Opening any other UUID adds the tab as a guest: it connects to that
+ *     UUID's host when online, merges state in both directions, and keeps
+ *     working against its local snapshot when the host is offline.
+ *   - One single address bar mirrors the current UUID: type another UUID (or
+ *     paste a share URL) and press Enter to switch/visit; the copy button
+ *     copies the share URL; the + button creates a fresh local board UUID.
+ *
+ * The mesh retains the previous reliability work: connection lifecycle guard,
+ * BoundedSet deduplication, 48KB chunking, CRDT + tombstone merge, and
+ * throttled cursor/element broadcasts.
  * @module network
  */
 
 import { Peer } from 'peerjs';
 import {
   state, peers, peerId, peerName, peerColor, persist, removeEl,
-  setPersistKey, getRoomKey, setSelfPeerId, tombstones, recordTombstone, clearHistory,
+  setPersistKey, setSelfPeerId, tombstones, recordTombstone, clearHistory,
 } from './state.js';
+import {
+  uuidv4, normalizeBoardInput, getOwnBoardId, getHashBoardId, setHashBoardId,
+  boardStorageKey, readBoard, listLocalBoards, migrateLegacyBoard, boardShareUrl,
+  isMyBoard, addMyBoard,
+} from './boards.js';
 import { uid, toast, deepCopy, BoundedSet } from './utils.js';
 import { requestRender, clearImageCache, clearAllImageCache } from './renderer.js';
 import { beats, sanitizeElement, mergeConcurrentDragProps, applyLiveMoveGeometry } from './crdt.js';
@@ -36,14 +45,17 @@ export const NET_STATUS = Object.freeze({
 });
 
 let peer = null;
-let myId = null;
-let _forceSaveId = false;
-let activeRoomId = null; // Non-null when user explicitly joined a foreign room
+let myId = null;            // our PeerJS id once open (own UUID when hosting, g-<uuid> as guest)
+let ownBoardId = null;      // stable UUID of this browser's home board
+let currentBoardId = null;  // UUID of the board currently open (#<uuid>)
+let hosting = true;         // currentBoardId === ownBoardId (this tab is the host)
+let netEpoch = 0;           // invalidates callbacks from a torn-down peer
+let _offlineNotified = false;
+const _timers = [];
 const conns = {};
 const seen = new BoundedSet(4000);
 let lastCursor = 0;
 const _bcache = {};
-const manualTargets = new Set();
 
 const STALE_CONN_MS = 20000;
 const CHUNK_THRESHOLD = 48 * 1024; // 48 KB threshold for WebRTC DataChannel framing
@@ -55,17 +67,11 @@ const incomingChunks = new Map();  // chunkId -> { parts: string[], received: nu
 // (e.g. in test suites) replace rather than stack duplicate handlers.
 let _boundHashChange = null;
 let _boundBeforeUnload = null;
-let _boundConnectClick = null;
-let _boundRemoteKeydown = null;
-let _boundMyIdClick = null;
-let _boundShareClick = null;
-let _boundLeaveClick = null;
-
-function roomFromHash() {
-  const hash = (window.location.hash || '').replace(/^#/, '');
-  const m = hash.match(/(?:room=)?([a-zA-Z0-9_-]+)/);
-  return m ? m[1] : '';
-}
+let _boundAddressKeydown = null;
+let _boundAddressFocus = null;
+let _boundAddressChange = null;
+let _boundCopyClick = null;
+let _boundNewClick = null;
 
 /**
  * Safely detach and close a connection, removing its entry from `conns` and `peers`.
@@ -81,7 +87,6 @@ function dropConn(id) {
     delete conns[id];
   }
   if (peers[id]) delete peers[id];
-  manualTargets.delete(id);
   updateNetUI();
   updatePresence();
   requestRender();
@@ -91,12 +96,7 @@ function pruneStaleConns() {
   const now = Date.now();
   for (const id in conns) {
     if (!conns[id]._opened && now - (conns[id]._ts || now) > STALE_CONN_MS) {
-      const wasJoining = activeRoomId === id && !state.persistable;
       dropConn(id);
-      if (wasJoining) {
-        toast('连接超时，已返回个人画布');
-        recoverFromFailedJoin(id);
-      }
     }
   }
   for (const [cid, entry] of incomingChunks.entries()) {
@@ -106,49 +106,22 @@ function pruneStaleConns() {
   }
 }
 
-/**
- * A manual / URL join to `targetId` failed (peer-unavailable, connection error
- * or timeout). Restore the user's own persisted canvas and persistence gate.
- */
-function recoverFromFailedJoin(targetId) {
-  if (!targetId || activeRoomId !== targetId || state.persistable) return;
-  activeRoomId = null;
-  manualTargets.delete(targetId);
-  if (window.location.hash && roomFromHash() === targetId) {
-    try {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    } catch (e) {
-      window.location.hash = '';
-    }
-  }
-  const myKey = 'wb-elements-v2:' + (myId || 'default');
-  setPersistKey(myKey);
-  try {
-    const raw = localStorage.getItem(myKey);
-    state.elements = raw ? (JSON.parse(raw) || {}) : {};
-  } catch (e) {
-    state.elements = {};
-  }
-  state.selectedId = null;
-  state.editingId = null;
-  state.__mut++;
-  state.persistable = true;
-  clearHistory();
-  clearAllImageCache();
+function notifyGuestOffline() {
+  if (_offlineNotified) return;
+  _offlineNotified = true;
+  toast('对方不在线，已打开本地画板');
   updateNetUI();
-  updatePresence();
-  requestRender();
 }
 
 /**
  * Connect to a remote peer ID
  * @param {string} remoteId
- * @param {boolean} [manual=false] Whether initiated directly by user action
+ * @param {boolean} [manual=false] Whether initiated directly by user action (toast on not-ready)
  */
 export function connectToPeer(remoteId, manual = false) {
   if (!remoteId || remoteId === myId) return false;
   if (!peer || !myId || !peer.open) {
-    toast('网络服务尚未就绪');
+    if (manual) toast('网络服务尚未就绪');
     return false;
   }
   if (conns[remoteId] && !conns[remoteId]._opened) {
@@ -163,47 +136,9 @@ export function connectToPeer(remoteId, manual = false) {
     return false;
   }
   if (!c) return false;
-  if (manual) {
-    manualTargets.add(remoteId);
-    activeRoomId = remoteId;
-  }
   setupConn(c, true);
-  return true;
-}
-
-/**
- * Leave the current foreign room and restore the user's own local whiteboard
- */
-export function leaveRoom() {
-  for (const id of Object.keys(conns)) {
-    dropConn(id);
-  }
-  activeRoomId = null;
-  if (window.location.hash) {
-    window.location.hash = '';
-  }
-  const remoteInput = document.getElementById('remote-id');
-  if (remoteInput) remoteInput.value = '';
-
-  const myKey = 'wb-elements-v2:' + (myId || 'default');
-  setPersistKey(myKey);
-  try {
-    const raw = localStorage.getItem(myKey);
-    state.elements = raw ? (JSON.parse(raw) || {}) : {};
-  } catch (e) {
-    state.elements = {};
-  }
-  state.selectedId = null;
-  state.editingId = null;
-  state.__mut++;
-  state.persistable = true;
-  clearHistory();
-  clearAllImageCache();
-  persist();
   updateNetUI();
-  updatePresence();
-  requestRender();
-  toast('已返回个人画布');
+  return true;
 }
 
 /**
@@ -213,161 +148,18 @@ export function getNetworkState() {
   const openPeers = Object.keys(conns).filter(id => conns[id] && conns[id]._opened);
   return {
     myId,
-    activeRoomId,
+    ownBoardId,
+    boardId: currentBoardId,
+    hosting,
+    activeRoomId: hosting ? null : currentBoardId,
     connectedPeers: openPeers,
     signalingOpen: Boolean(peer && peer.open),
     persistable: state.persistable,
   };
 }
 
-function showRoomConflictModal(oldId, onRetryOriginal, onUseNewRoom) {
-  const existing = document.getElementById('room-conflict-modal');
-  if (existing) existing.remove();
-
-  const overlay = document.createElement('div');
-  overlay.id = 'room-conflict-modal';
-  overlay.style.cssText = [
-    'position: fixed',
-    'top: 0',
-    'left: 0',
-    'width: 100vw',
-    'height: 100vh',
-    'background: rgba(0,0,0,0.55)',
-    'display: flex',
-    'align-items: center',
-    'justify-content: center',
-    'z-index: 100000',
-  ].join(';');
-
-  const box = document.createElement('div');
-  box.style.cssText = [
-    'background: #fff',
-    'border-radius: 10px',
-    'padding: 28px 32px',
-    'max-width: 420px',
-    'width: 90%',
-    'box-shadow: 0 8px 30px rgba(0,0,0,0.25)',
-  ].join(';');
-
-  const h2 = document.createElement('h2');
-  h2.style.cssText = 'margin:0 0 12px;font-size:18px;font-weight:600;color:#1a1a1a;';
-  h2.textContent = '房间号被占用';
-  box.appendChild(h2);
-
-  const desc = document.createElement('p');
-  desc.style.cssText = 'margin:0 0 6px;font-size:14px;color:#555;line-height:1.6;';
-  desc.appendChild(document.createTextNode('原房间号 '));
-  const code = document.createElement('code');
-  code.style.cssText = 'background:#f0f0f0;padding:2px 6px;border-radius:4px;font-family:monospace;font-size:13px;';
-  code.textContent = oldId;
-  desc.appendChild(code);
-  desc.appendChild(document.createTextNode(' 已被其他用户占用。'));
-  box.appendChild(desc);
-
-  const tip = document.createElement('p');
-  tip.style.cssText = 'margin:0 0 20px;font-size:13px;color:#999;line-height:1.5;';
-  tip.textContent = '你可以重试原房间号，或者使用一个新的随机房间号。';
-  box.appendChild(tip);
-
-  const btnRow = document.createElement('div');
-  btnRow.style.cssText = 'display:flex;gap:12px;';
-
-  const retryBtn = document.createElement('button');
-  retryBtn.style.cssText = [
-    'flex:1',
-    'padding:10px 16px',
-    'border:1px solid #d0d0d0',
-    'border-radius:6px',
-    'background:#f5f5f5',
-    'color:#333',
-    'font-size:14px',
-    'cursor:pointer',
-  ].join(';');
-  retryBtn.textContent = '重试原房间';
-  retryBtn.addEventListener('mouseenter', () => { retryBtn.style.background = '#e8e8e8'; });
-  retryBtn.addEventListener('mouseleave', () => { retryBtn.style.background = '#f5f5f5'; });
-  retryBtn.addEventListener('click', () => { overlay.remove(); onRetryOriginal(); });
-  btnRow.appendChild(retryBtn);
-
-  const newBtn = document.createElement('button');
-  newBtn.style.cssText = [
-    'flex:1',
-    'padding:10px 16px',
-    'border:none',
-    'border-radius:6px',
-    'background:#2b6fe2',
-    'color:#fff',
-    'font-size:14px',
-    'font-weight:500',
-    'cursor:pointer',
-  ].join(';');
-  newBtn.textContent = '使用新房间号';
-  newBtn.addEventListener('mouseenter', () => { newBtn.style.background = '#2361cb'; });
-  newBtn.addEventListener('mouseleave', () => { newBtn.style.background = '#2b6fe2'; });
-  newBtn.addEventListener('click', () => { overlay.remove(); onUseNewRoom(); });
-  btnRow.appendChild(newBtn);
-
-  box.appendChild(btnRow);
-  overlay.appendChild(box);
-  document.body.appendChild(overlay);
-}
-
-function showShareDialog(url) {
-  const existing = document.getElementById('share-dialog');
-  if (existing) existing.remove();
-
-  const targetRoom = activeRoomId || myId;
-  const overlay = document.createElement('div');
-  overlay.id = 'share-dialog';
-  overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.55);z-index:10000;display:flex;align-items:center;justify-content:center;';
-
-  const dialog = document.createElement('div');
-  dialog.style.cssText = 'background:#fff;border-radius:12px;padding:24px;max-width:400px;width:90%;box-shadow:0 8px 32px rgba(0,0,0,0.3);';
-
-  dialog.innerHTML = `
-    <h3 style="margin:0 0 12px 0;font-size:16px;">分享房间链接</h3>
-    <p style="margin:0 0 12px 0;font-size:13px;color:#666;">复制链接发给好友，对方打开即可加入同屏协作。</p>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px;">
-      <input type="text" id="share-url-input" readonly
-        style="flex:1;padding:8px 12px;border:1px solid #ddd;border-radius:6px;font-size:12px;font-family:monospace;">
-      <button id="share-copy-btn" style="padding:8px 16px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:13px;white-space:nowrap;">复制链接</button>
-    </div>
-    <div style="display:flex;gap:8px;">
-      <button id="share-copy-id-btn" style="padding:8px 16px;background:#f0f0f0;color:#333;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px;">复制房间ID</button>
-      <button id="share-close-btn" style="padding:8px 16px;background:#f0f0f0;color:#333;border:1px solid #ddd;border-radius:6px;cursor:pointer;font-size:13px;margin-left:auto;">关闭</button>
-    </div>
-  `;
-
-  overlay.appendChild(dialog);
-  document.body.appendChild(overlay);
-
-  // Assign untrusted URL / room id through DOM properties, never innerHTML.
-  const urlInput = document.getElementById('share-url-input');
-  if (urlInput) urlInput.value = url;
-  const copyIdBtn = document.getElementById('share-copy-id-btn');
-  if (copyIdBtn) copyIdBtn.textContent = `复制房间ID (${targetRoom})`;
-
-  document.getElementById('share-copy-btn').addEventListener('click', () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(url).then(() => toast('已复制链接')).catch(() => toast(url));
-    } else {
-      toast(url);
-    }
-  });
-
-  document.getElementById('share-copy-id-btn').addEventListener('click', () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(targetRoom).then(() => toast('已复制房间ID')).catch(() => toast(targetRoom));
-    } else {
-      toast(targetRoom);
-    }
-  });
-
-  document.getElementById('share-close-btn').addEventListener('click', () => overlay.remove());
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-}
-
 function bootPeer(id, retries) {
+  const epoch = netEpoch;
   let p;
   try {
     p = new Peer(id);
@@ -377,40 +169,37 @@ function bootPeer(id, retries) {
   }
   peer = p;
 
-  p.on('open', id2 => onPeerOpen(id2, Boolean(id)));
+  p.on('open', id2 => { if (epoch === netEpoch) onPeerOpen(id2); });
 
-  p.on('connection', conn => setupConn(conn, false));
+  p.on('connection', conn => { if (epoch === netEpoch) setupConn(conn, false); });
 
   p.on('error', err => {
-    if (!err) return;
+    if (!err || epoch !== netEpoch) return;
     if (err.type === 'peer-unavailable') {
       const m = String(err.message || '').match(/peer ([\w.-]+)/);
-      const target = m ? m[1] : null;
+      const target = m ? m[1] : currentBoardId;
       if (target) {
-        const isManual = manualTargets.has(target) || activeRoomId === target;
+        const wasGuestHostLink = !hosting && target === currentBoardId;
         dropConn(target);
-        if (isManual) {
-          toast('目标用户未在线或房间号不存在');
-          recoverFromFailedJoin(target);
-        }
-      } else {
-        pruneStaleConns();
-        toast('目标用户未在线或房间号不存在');
+        if (wasGuestHostLink) notifyGuestOffline();
       }
       return;
     }
     if (err.type === 'unavailable-id') {
       try { p.destroy(); } catch (e) {}
+      if (epoch !== netEpoch) return;
       if (retries > 0) {
-        toast('房间号被占用，正在重试…');
-        setTimeout(() => bootPeer(id, retries - 1), 1200);
-      } else {
-        showRoomConflictModal(id, () => {
-          bootPeer(id, 3);
-        }, () => {
-          _forceSaveId = true;
-          bootPeer(undefined, 0);
-        });
+        toast('画板 UUID 正在初始化，重试中…');
+        setTimeout(() => {
+          if (epoch === netEpoch) bootPeer(id, retries - 1);
+        }, 1200);
+      } else if (hosting) {
+        // The same UUID is already hosted by another tab/window on this
+        // machine: join it as a guest over the same address instead of
+        // inventing a new room id.
+        hosting = false;
+        toast('此画板已在其他窗口在线，以访客身份加入');
+        bootPeer('g-' + uuidv4(), 0);
       }
       return;
     }
@@ -418,123 +207,249 @@ function bootPeer(id, retries) {
   });
 
   p.on('disconnected', () => {
-    if (peer === p && !p.destroyed) {
+    if (epoch === netEpoch && peer === p && !p.destroyed) {
       try { p.reconnect(); } catch (e) {}
     }
   });
   return p;
 }
 
-function onPeerOpen(id, fromStorage) {
+function onPeerOpen(id) {
   myId = id;
   setSelfPeerId(id);
-  if (fromStorage || _forceSaveId || !localStorage.getItem('wb-peer-id')) {
-    try { localStorage.setItem('wb-peer-id', id); } catch (e) {}
-  }
-  _forceSaveId = false;
-
-  if (!roomFromHash()) {
-    const prevKey = getRoomKey();
-    const newKey = 'wb-elements-v2:' + id;
-    setPersistKey(newKey);
-    // First visit: content drawn during the ~8s PeerJS connect window was saved
-    // under the :default key. Move it to the real room key immediately so a
-    // refresh before the next edit cannot lose it.
-    if (prevKey === 'default' && newKey !== 'wb-elements-v2:default') {
-      if (Object.keys(state.elements).length > 0) persist();
-      try { localStorage.removeItem('wb-elements-v2:default'); } catch (e) {}
-    }
-  }
-  const el = document.getElementById('my-id');
-  if (el) {
-    el.textContent = '房间: ' + id;
-    el.title = '点击复制我的房间ID: ' + id;
-  }
+  updateAddressBar();
   updateNetUI();
   broadcast({ t: 'presence', name: peerName, color: peerColor });
-  toast('已上线，可邀请好友同屏协作');
 
-  const target = roomFromHash();
-  if (target && target !== id) {
-    state.persistable = false;
-    activeRoomId = target;
-    if (!joinRoomFromUrl(target)) recoverFromFailedJoin(target);
+  if (hosting) {
+    toast('已上线，把地址栏的 UUID 发给对方即可访问');
+  } else {
+    toast('正在访问画板…');
+    connectToPeer(currentBoardId, true);
   }
 }
 
-function joinRoomFromUrl(targetRoomId) {
-  const remoteInput = document.getElementById('remote-id');
-  if (remoteInput) remoteInput.value = targetRoomId;
-  toast('正在加入房间: ' + targetRoomId);
-  const ok = connectToPeer(targetRoomId, true);
-  if (!ok) {
-    // connectToPeer already reported why; caller rolls back via recoverFromFailedJoin.
+/** Tear down the current PeerJS peer and all mesh connections. */
+function teardownNetwork() {
+  netEpoch++;
+  for (const id of Object.keys(conns)) {
+    const c = conns[id];
+    if (!c) continue;
+    c._detached = true;
+    try { c.close(); } catch (e) {}
+    delete conns[id];
   }
-  return ok;
+  for (const k of Object.keys(peers)) delete peers[k];
+  if (peer) {
+    const p = peer;
+    peer = null;
+    try { p.destroy(); } catch (e) {}
+  }
+  for (const t of _timers.splice(0)) {
+    try { clearInterval(t); } catch (e) {}
+  }
+  myId = null;
+  setSelfPeerId(null);
+  incomingChunks.clear();
+}
+
+function bootForBoard() {
+  if (hosting) {
+    // Host the current board's UUID itself (own UUID, or a local board created here).
+    bootPeer(currentBoardId, 3);
+  } else {
+    // A guest must not claim the board UUID itself; use an ephemeral prefixed id.
+    bootPeer('g-' + uuidv4(), 0);
+  }
+}
+
+/**
+ * Switch to another UUID board: snapshot the current board, load (or create)
+ * the target board's local snapshot, then host it (own UUID) or join as guest.
+ * @param {string} rawId
+ * @returns {boolean} whether the board changed
+ */
+export function switchBoard(rawId) {
+  const nextId = normalizeBoardInput(rawId);
+  if (!nextId || nextId === currentBoardId) return false;
+
+  // 1) Snapshot the board we are leaving under its own UUID key.
+  if (currentBoardId) persist();
+  // 2) Drop the old peer graph; every board gets a fresh connection context.
+  teardownNetwork();
+
+  // 3) Route local storage to the new board and load (or create) its snapshot.
+  currentBoardId = nextId;
+  hosting = isMyBoard(nextId, ownBoardId);
+  setPersistKey(boardStorageKey(nextId));
+  state.persistable = true;
+  const stored = readBoard(nextId);
+  state.elements = stored || {};
+  state.selectedId = null;
+  state.selectedIds = new Set();
+  state.hoverId = null;
+  state.marquee = null;
+  state.editingId = null;
+  state.drag = null;
+  state.connectFrom = null;
+  state.__mut++;
+  clearHistory();
+  clearAllImageCache();
+  persist(); // materialize a new local board so it appears in the address-bar list
+
+  // 4) Keep URL hash + address bar in sync.
+  if (getHashBoardId() !== nextId) setHashBoardId(nextId, false);
+  _offlineNotified = false;
+  updateAddressBar(true);
+  updateNetUI();
+  updatePresence();
+  requestRender();
+
+  // 5) Host our own UUID; otherwise connect as a guest to the UUID's host.
+  bootForBoard();
+  return true;
+}
+
+/**
+ * Navigate to a board UUID (address bar Enter, new-board button, etc.).
+ * Pushes a history entry so browser Back returns to the previous board.
+ * @param {string} rawId
+ */
+export function navigateToBoard(rawId) {
+  const id = normalizeBoardInput(rawId);
+  if (!id || id === currentBoardId) return false;
+  setHashBoardId(id, false); // push history entry (fires hashchange async; switch synchronously below)
+  switchBoard(id);           // the later hashchange event sees currentBoardId === id and no-ops
+  return true;
+}
+
+function commitAddressInput() {
+  const input = document.getElementById('board-address');
+  if (!input) return;
+  const id = normalizeBoardInput(input.value);
+  if (!id) {
+    toast('请输入合法的画板 UUID');
+    input.value = currentBoardId || '';
+    return;
+  }
+  if (id === currentBoardId) {
+    input.value = currentBoardId;
+    return;
+  }
+  if (!navigateToBoard(id)) input.value = currentBoardId || '';
+}
+
+function refreshBoardList() {
+  const list = document.getElementById('board-list');
+  if (!list) return;
+  const boards = listLocalBoards(ownBoardId);
+  if (ownBoardId && !boards.some(b => b.own)) boards.unshift({ id: ownBoardId, count: 0, own: true });
+  list.innerHTML = '';
+  for (const b of boards) {
+    const opt = document.createElement('option');
+    opt.value = b.id;
+    opt.label = b.own ? '我的画板' : b.mine ? `我的画板 · ${b.count} 个元素` : `${b.count} 个元素`;
+    list.appendChild(opt);
+  }
+}
+
+function updateAddressBar(force = false) {
+  const input = document.getElementById('board-address');
+  if (input) {
+    if (force || document.activeElement !== input) input.value = currentBoardId || '';
+  }
+  refreshBoardList();
+}
+
+function bindBoardAddressUI() {
+  const input = document.getElementById('board-address');
+  if (input) {
+    if (_boundAddressKeydown) input.removeEventListener('keydown', _boundAddressKeydown);
+    _boundAddressKeydown = e => {
+      if (e.key === 'Enter') {
+        if (e.preventDefault) e.preventDefault();
+        commitAddressInput();
+      } else if (e.key === 'Escape') {
+        input.value = currentBoardId || '';
+        if (input.blur) input.blur();
+      }
+    };
+    input.addEventListener('keydown', _boundAddressKeydown);
+
+    if (_boundAddressFocus) input.removeEventListener('focus', _boundAddressFocus);
+    _boundAddressFocus = () => {
+      refreshBoardList();
+      try { if (input.select) input.select(); } catch (e) {}
+    };
+    input.addEventListener('focus', _boundAddressFocus);
+
+    if (_boundAddressChange) input.removeEventListener('change', _boundAddressChange);
+    _boundAddressChange = () => commitAddressInput();
+    input.addEventListener('change', _boundAddressChange);
+  }
+
+  const copyBtn = document.getElementById('board-copy-btn');
+  if (copyBtn) {
+    if (_boundCopyClick) copyBtn.removeEventListener('click', _boundCopyClick);
+    _boundCopyClick = () => {
+      const url = boardShareUrl(currentBoardId || ownBoardId);
+      const clip = typeof navigator !== 'undefined' && navigator.clipboard;
+      if (clip && clip.writeText) {
+        clip.writeText(url).then(() => toast('已复制画板链接')).catch(() => toast(url));
+      } else {
+        toast(url);
+      }
+    };
+    copyBtn.addEventListener('click', _boundCopyClick);
+  }
+
+  const newBtn = document.getElementById('board-new-btn');
+  if (newBtn) {
+    if (_boundNewClick) newBtn.removeEventListener('click', _boundNewClick);
+    _boundNewClick = () => {
+      const newId = uuidv4();
+      addMyBoard(newId); // created here → this device hosts it when open
+      if (navigateToBoard(newId)) toast('已新建本地画板 ' + newId.slice(0, 8));
+    };
+    newBtn.addEventListener('click', _boundNewClick);
+  }
 }
 
 export function initNetwork() {
-  // Reset connection state cleanly on re-initialization
-  for (const id of Object.keys(conns)) {
-    delete conns[id];
-  }
-  manualTargets.clear();
+  teardownNetwork();
+  seen.clear();
   incomingChunks.clear();
-  activeRoomId = null;
+  _offlineNotified = false;
 
-  let storedId;
-  try { storedId = localStorage.getItem('wb-peer-id') || undefined; } catch (e) { storedId = undefined; }
-  bootPeer(storedId, 3);
+  ownBoardId = getOwnBoardId();
+  const fromHash = getHashBoardId();
+  currentBoardId = fromHash || ownBoardId;
+  if (!fromHash) setHashBoardId(ownBoardId, true); // URL shows your own UUID from the first visit
+  hosting = isMyBoard(currentBoardId, ownBoardId);
+  setPersistKey(boardStorageKey(currentBoardId));
+  state.persistable = true;
+  if (hosting) migrateLegacyBoard(ownBoardId);
+
+  updateAddressBar(true);
 
   if (_boundHashChange) window.removeEventListener('hashchange', _boundHashChange);
   _boundHashChange = () => {
-    const newRoom = roomFromHash();
-    const ownHash = !newRoom || newRoom === myId;
-    if (newRoom && newRoom !== myId && newRoom !== getRoomKey()) {
-      persist();
-      state.persistable = false;
-      activeRoomId = newRoom;
-      state.elements = {};
-      state.selectedId = null;
-      state.editingId = null;
-      state.__mut++;
-      const newKey = 'wb-elements-v2:' + newRoom;
-      setPersistKey(newKey);
-      clearHistory();
-      clearAllImageCache();
-      updateNetUI();
-      requestRender();
-    } else if (ownHash && !state.persistable) {
-      activeRoomId = null;
-      const myKey = 'wb-elements-v2:' + (myId || 'default');
-      setPersistKey(myKey);
-      try {
-        const raw = localStorage.getItem(myKey);
-        state.elements = raw ? (JSON.parse(raw) || {}) : {};
-      } catch (e) {
-        state.elements = {};
-      }
-      state.selectedId = null;
-      state.editingId = null;
-      state.__mut++;
-      state.persistable = true;
-      clearHistory();
-      clearAllImageCache();
-      persist();
-      updateNetUI();
-      requestRender();
-    }
-    if (newRoom && newRoom !== myId && !conns[newRoom]) {
-      if (!joinRoomFromUrl(newRoom)) recoverFromFailedJoin(newRoom);
-    }
+    const fromUrl = getHashBoardId();
+    if (!fromUrl) setHashBoardId(ownBoardId, true);
+    const target = fromUrl || ownBoardId;
+    if (target !== currentBoardId) switchBoard(target);
   };
   window.addEventListener('hashchange', _boundHashChange);
 
-  setInterval(() => {
+  bindBoardAddressUI();
+
+  bootForBoard();
+
+  _timers.push(setInterval(() => {
     if (peer && peer.open) {
       broadcast({ t: 'presence', name: peerName, color: peerColor });
     }
-  }, 4000);
+  }, 4000));
 
   if (_boundBeforeUnload) window.removeEventListener('beforeunload', _boundBeforeUnload);
   _boundBeforeUnload = () => {
@@ -543,7 +458,7 @@ export function initNetwork() {
   };
   window.addEventListener('beforeunload', _boundBeforeUnload);
 
-  setInterval(() => {
+  _timers.push(setInterval(() => {
     const now = performance.now();
     let changed = false;
     for (const id in peers) {
@@ -557,91 +472,11 @@ export function initNetwork() {
       requestRender();
     }
     pruneStaleConns();
-  }, 5000);
-
-  const copyBtn = document.getElementById('copy-id');
-  if (copyBtn) {
-    copyBtn.addEventListener('click', () => {
-      if (myId && navigator.clipboard) {
-        navigator.clipboard.writeText(myId).then(() => toast('已复制我的ID: ' + myId)).catch(() => toast(myId));
-      } else toast(myId || '');
-    });
-  }
-
-  const myIdEl = document.getElementById('my-id');
-  if (myIdEl) {
-    myIdEl.style.cursor = 'pointer';
-    if (_boundMyIdClick) myIdEl.removeEventListener('click', _boundMyIdClick);
-    _boundMyIdClick = () => {
-      const idToCopy = activeRoomId || myId;
-      if (!idToCopy) return;
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(idToCopy).then(() => toast('已复制房间ID: ' + idToCopy)).catch(() => toast(idToCopy));
-      } else {
-        toast(idToCopy);
-      }
-    };
-    myIdEl.addEventListener('click', _boundMyIdClick);
-  }
-
-  const shareBtn = document.getElementById('share-link-btn');
-  if (shareBtn) {
-    if (_boundShareClick) shareBtn.removeEventListener('click', _boundShareClick);
-    _boundShareClick = () => {
-      const targetRoom = activeRoomId || myId;
-      if (!targetRoom) { toast('请等待连接建立'); return; }
-      const url = new URL(window.location.href);
-      url.hash = `room=${targetRoom}`;
-      showShareDialog(url.toString());
-    };
-    shareBtn.addEventListener('click', _boundShareClick);
-  }
-
-  const connectBtn = document.getElementById('connect-btn');
-  if (connectBtn) {
-    if (_boundConnectClick) connectBtn.removeEventListener('click', _boundConnectClick);
-    _boundConnectClick = () => {
-      const v = document.getElementById('remote-id').value.trim();
-      if (!v) return;
-      if (v === myId) { toast('不能连接自己'); return; }
-      if (conns[v] && conns[v]._opened) { toast('已连接'); return; }
-      if (!peer || !myId || !peer.open) { toast('网络服务尚未就绪'); return; }
-      persist();
-      state.persistable = false;
-      activeRoomId = v;
-      state.elements = {};
-      state.selectedId = null;
-      state.editingId = null;
-      state.__mut++;
-      setPersistKey('wb-elements-v2:' + v);
-      clearHistory();
-      clearAllImageCache();
-      if (!connectToPeer(v, true)) {
-        recoverFromFailedJoin(v);
-        return;
-      }
-      updateNetUI();
-      requestRender();
-      toast('正在连接…');
-    };
-    connectBtn.addEventListener('click', _boundConnectClick);
-  }
-
-  const leaveBtn = document.getElementById('leave-btn');
-  if (leaveBtn) {
-    if (_boundLeaveClick) leaveBtn.removeEventListener('click', _boundLeaveClick);
-    _boundLeaveClick = () => leaveRoom();
-    leaveBtn.addEventListener('click', _boundLeaveClick);
-  }
-
-  const remoteInput = document.getElementById('remote-id');
-  if (remoteInput) {
-    if (_boundRemoteKeydown) remoteInput.removeEventListener('keydown', _boundRemoteKeydown);
-    _boundRemoteKeydown = e => {
-      if (e.key === 'Enter') document.getElementById('connect-btn').click();
-    };
-    remoteInput.addEventListener('keydown', _boundRemoteKeydown);
-  }
+    // Guest: quietly retry the host UUID until it comes online.
+    if (!hosting && peer && peer.open && myId && currentBoardId && currentBoardId !== myId && !conns[currentBoardId]) {
+      connectToPeer(currentBoardId, false);
+    }
+  }, 5000));
 }
 
 function setupConn(conn, isInitiator = false) {
@@ -661,7 +496,10 @@ function setupConn(conn, isInitiator = false) {
   conn.on('open', () => {
     if (conn._detached) return;
     conn._opened = true;
-    manualTargets.delete(conn.peer);
+    if (!hosting && conn.peer === currentBoardId) {
+      _offlineNotified = false;
+      toast('已连接画板，实时同步中');
+    }
     updateNetUI();
 
     const existingPeers = Object.keys(conns).filter(p => p !== conn.peer && conns[p]._opened);
@@ -670,7 +508,13 @@ function setupConn(conn, isInitiator = false) {
     }
 
     if (isInitiator) {
-      sendOnConn(conn, { t: 'request' });
+      // Include our local snapshot so a board cached offline on this device
+      // merges both ways when the host comes online again.
+      sendOnConn(conn, {
+        t: 'request',
+        elements: state.elements,
+        tombstones: Array.from(tombstones),
+      });
     }
     broadcast({ t: 'presence', name: peerName, color: peerColor });
   });
@@ -694,20 +538,15 @@ function setupConn(conn, isInitiator = false) {
     const wasOpened = conn._opened;
     delete conns[conn.peer];
     delete peers[conn.peer];
-    manualTargets.delete(conn.peer);
     updateNetUI();
     updatePresence();
     requestRender();
-    if (!wasOpened) recoverFromFailedJoin(conn.peer);
+    if (wasOpened && !hosting && conn.peer === currentBoardId) notifyGuestOffline();
   });
 
   conn.on('error', () => {
     if (conn._detached || (conns[conn.peer] && conns[conn.peer] !== conn)) return;
-    const wasOpened = conn._opened;
-    if (!wasOpened) {
-      dropConn(conn.peer);
-      recoverFromFailedJoin(conn.peer);
-    }
+    if (!conn._opened) dropConn(conn.peer);
   });
 }
 
@@ -747,11 +586,12 @@ function handleChunk(m, conn) {
 function sendOnConn(conn, msg) {
   if (!conn || !conn.open) return;
   try {
-    // Serialize heavy payloads (any state sync, or an image upsert) so chunking
-    // is decided by the real serialized size, not by element count.
+    // Serialize heavy payloads (any state sync/request snapshot, or an image
+    // upsert) so chunking is decided by the real serialized size.
     const mightBeLarge =
       (msg.t === 'upsert' && msg.el && msg.el.type === 'image' && msg.el.dataUrl) ||
-      msg.t === 'state';
+      msg.t === 'state' ||
+      (msg.t === 'request' && msg.elements);
 
     if (mightBeLarge) {
       const raw = JSON.stringify(msg);
@@ -810,6 +650,34 @@ function applyRemoteTombstone(id, rev) {
     if (state.selectedId === id) state.selectedId = null;
     if (state.editingId === id) state.editingId = null;
   }
+}
+
+/** Merge a snapshot sent by a guest on connect (tombstones + elements). */
+function mergeIncomingSnapshot(m) {
+  if (Array.isArray(m.tombstones)) {
+    for (const t of m.tombstones) {
+      if (Array.isArray(t) && typeof t[0] === 'string' && t[0]) {
+        applyRemoteTombstone(t[0], t[1]);
+      } else if (typeof t === 'string' && t) {
+        applyRemoteTombstone(t, 1);
+      }
+    }
+  }
+  const incoming = m.elements || {};
+  for (const id in incoming) {
+    const el = sanitizeElement(incoming[id], m.pid);
+    if (!el) continue;
+    const delRev = tombstones.get(id) || 0;
+    if (delRev > 0 && (el.rev || 0) <= delRev) continue;
+    const cur = state.elements[id];
+    if (!cur || beats(el, cur)) {
+      state.elements[id] = el;
+      if (delRev > 0) tombstones.delete(id);
+    }
+  }
+  state.__mut++;
+  persist();
+  requestRender();
 }
 
 function handleMsg(m, conn) {
@@ -915,6 +783,9 @@ function handleMsg(m, conn) {
     persist();
     requestRender();
   } else if (m.t === 'request') {
+    // A peer asking for the board state may carry its own offline snapshot:
+    // merge it first so both sides converge, then reply with the merged state.
+    if (m.elements || m.tombstones) mergeIncomingSnapshot(m);
     const syncPayload = {
       t: 'state',
       elements: state.elements,
@@ -1013,15 +884,34 @@ export function broadcastThrottled(el) {
 }
 
 function updateNetUI() {
-  const n = Object.keys(conns).length;
-  const el = document.getElementById('net-count');
-  if (el) el.textContent = n ? (`同屏中: ${n + 1}人`) : '单人模式';
-
-  const leaveBtn = document.getElementById('leave-btn');
-  if (leaveBtn) {
-    leaveBtn.style.display = (!state.persistable || activeRoomId) ? '' : 'none';
+  const openCount = Object.keys(conns).filter(id => conns[id] && conns[id]._opened).length;
+  const dot = document.getElementById('board-status-dot');
+  if (dot) {
+    let cls = 'wait';
+    let tip = '正在连接…';
+    if (!peer || !peer.open) {
+      cls = 'wait';
+      tip = '正在连接…';
+    } else if (hosting) {
+      if (openCount > 0) { cls = 'online'; tip = `在线协作 · ${openCount} 位访客`; }
+      else { cls = 'ready'; tip = '在线 · 等待他人用此 UUID 访问'; }
+    } else if (openCount > 0) {
+      cls = 'online';
+      tip = '已连接画板主人';
+    } else {
+      cls = 'wait';
+      tip = '对方不在线或连接中 · 本地画板';
+    }
+    dot.className = 'board-dot ' + cls;
+    dot.title = tip;
   }
-  bus.emit(EVENTS.NET_STATUS, { peers: n, persistable: state.persistable, activeRoomId });
+  bus.emit(EVENTS.NET_STATUS, {
+    peers: openCount,
+    persistable: state.persistable,
+    activeRoomId: hosting ? null : currentBoardId,
+    boardId: currentBoardId,
+    hosting,
+  });
 }
 
 export function updatePresence() {

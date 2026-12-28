@@ -4,14 +4,6 @@
   .tool kbd {
     display: none;
   }
-
-  .net-id {
-    max-width: 96px;
-  }
-
-  .rid {
-    width: 82px;
-  }
 }
 
 @media (max-width: 640px) {
@@ -25,15 +17,23 @@
     font-size: 13px;
   }
 
-  .presence,
-  .net-id,
-  .net-count {
+  .presence {
     display: none;
   }
 
-  .net {
-    padding-left: 4px;
-    border-left: 0;
+  .board-bar {
+    height: 30px;
+    padding: 0 2px 0 8px;
+    gap: 1px;
+  }
+
+  .board-address {
+    font-size: 11px;
+  }
+
+  .board-icon-btn {
+    width: 22px;
+    height: 22px;
   }
 
   .tools-dock {

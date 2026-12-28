@@ -35,7 +35,8 @@ export const state = {
   H: 0,
   // Structural mutation counter used to invalidate sortedIds & contentBounds caches
   __mut: 0,
-  // True only when viewing/editing the user's own room; false when inside a foreign room
+  // Persistence gate. Every UUID board is a local board now, so the app keeps this true;
+  // the primitive remains for tests/defensive callers.
   persistable: true,
 };
 

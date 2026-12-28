@@ -7,11 +7,11 @@ import assert from 'node:assert/strict';
 import { shim } from './setup.mjs';
 import { MockPeer } from './mock-peer.mjs';
 import {
-  initNetwork, connectToPeer, leaveRoom, getNetworkState,
+  initNetwork, connectToPeer, getNetworkState, switchBoard, navigateToBoard,
 } from '../src/js/network.js';
 import {
   state, resetState, setPersistKey, persist, pushUndo, undo, redo,
-  undoStack, redoStack, tombstones, upsert, removeEl, bringToFront,
+  undoStack, redoStack, tombstones, upsert, removeEl, bringToFront, getRoomKey,
 } from '../src/js/state.js';
 import { parseGif } from '../src/js/gif.js';
 import { applyLiveMoveGeometry } from '../src/js/crdt.js';
@@ -21,6 +21,7 @@ const note = (id, rev = 1, extra = {}) => ({
 });
 
 function bootNetwork(id) {
+  shim.window.location.hash = '';
   initNetwork();
   const p = MockPeer.instances.at(-1);
   p.emit('open', id);
@@ -120,7 +121,7 @@ test('versioned tombstones: stale upserts/fullSync rejected, higher rev undo acc
   state.elements = {};
 });
 
-test('leaveRoom clears undo/redo history and tombstones so Ctrl+Z cannot clobber personal board', () => {
+test('switching boards clears undo/redo history and tombstones so Ctrl+Z cannot clobber another board', () => {
   localStorage.clear();
   localStorage.setItem('wb-peer-id', 'own-leave');
   const own = { OWN: note('OWN', 1, { text: 'mine' }) };
@@ -128,14 +129,13 @@ test('leaveRoom clears undo/redo history and tombstones so Ctrl+Z cannot clobber
   resetState();
   state.persistable = true;
   setPersistKey('wb-elements-v2:own-leave');
-  const p = bootNetwork('own-leave');
+  bootNetwork('own-leave');
   state.elements = JSON.parse(JSON.stringify(own));
   persist();
 
-  connectToPeer('foreign-x', true);
-  const conn = p._conns.at(-1);
-  conn.emit('open');
-  state.persistable = false;
+  // move to another UUID board and build up local history + tombstones there
+  switchBoard('other-board');
+  assert.equal(getRoomKey(), 'other-board');
   state.elements = { FOREIGN: note('FOREIGN', 1, { text: 'theirs' }) };
   pushUndo();
   upsert(note('FOREIGN2', 1), false);
@@ -143,21 +143,22 @@ test('leaveRoom clears undo/redo history and tombstones so Ctrl+Z cannot clobber
   assert.ok(undoStack.length > 0);
   assert.ok(tombstones.size > 0);
 
-  leaveRoom();
+  switchBoard('own-leave');
+  assert.equal(getRoomKey(), 'own-leave');
   assert.equal(state.persistable, true);
-  assert.equal(undoStack.length, 0, 'undoStack cleared on leave');
-  assert.equal(redoStack.length, 0, 'redoStack cleared on leave');
-  assert.equal(tombstones.size, 0, 'tombstones cleared on leave');
-  assert.ok(state.elements.OWN, 'personal board restored');
+  assert.equal(undoStack.length, 0, 'undoStack cleared on board switch');
+  assert.equal(redoStack.length, 0, 'redoStack cleared on board switch');
+  assert.equal(tombstones.size, 0, 'tombstones cleared on board switch');
+  assert.ok(state.elements.OWN, 'own board restored');
   assert.equal(state.elements.FOREIGN, undefined);
 
   undo();
   redo();
-  assert.deepEqual(Object.keys(state.elements), ['OWN'], 'undo/redo after leave do not resurrect foreign room');
+  assert.deepEqual(Object.keys(state.elements), ['OWN'], 'undo/redo after switch do not resurrect other board');
   state.elements = {};
 });
 
-test('failed manual join restores personal board and persistable=true', () => {
+test('visiting an offline UUID stays on its local board (no rollback) and keeps local edits', () => {
   localStorage.clear();
   localStorage.setItem('wb-peer-id', 'own-recover');
   const own = { OWN: note('OWN', 1, { text: 'recover me' }) };
@@ -166,41 +167,46 @@ test('failed manual join restores personal board and persistable=true', () => {
   state.persistable = true;
   setPersistKey('wb-elements-v2:own-recover');
   const p = bootNetwork('own-recover');
+  assert.equal(p.id, 'own-recover');
   state.elements = JSON.parse(JSON.stringify(own));
   persist();
 
-  shim.dom.getElementById('remote-id').value = 'offline-room';
-  const btn = shim.dom.getElementById('connect-btn');
-  const click = btn._listeners.get('click');
-  click[click.length - 1]();
-  assert.equal(state.persistable, false, 'join attempt enters non-persistable state');
-  assert.deepEqual(state.elements, {}, 'local canvas cleared for foreign room');
-  assert.equal(p._conns.at(-1).peer, 'offline-room');
+  assert.equal(navigateToBoard('offline-room'), true);
+  assert.equal(getNetworkState().boardId, 'offline-room');
+  assert.equal(getNetworkState().hosting, false);
+  assert.deepEqual(state.elements, {}, 'new local snapshot for the offline UUID');
+  const gp = MockPeer.instances.at(-1);
+  assert.match(gp.id, /^g-/);
+  gp.emit('open', gp.id);
+  assert.equal(gp._conns.at(-1).peer, 'offline-room');
 
-  p.emit('error', {
+  gp.emit('error', {
     type: 'peer-unavailable',
     message: 'Could not connect to peer offline-room',
     data: 'offline',
   });
 
-  assert.equal(state.persistable, true, 'persistable restored after failed join');
-  assert.ok(state.elements.OWN, 'personal canvas restored');
-  assert.equal(state.elements.OWN.text, 'recover me');
-  assert.equal(getNetworkState().activeRoomId, null, 'activeRoomId rolled back');
+  assert.equal(getNetworkState().boardId, 'offline-room', 'stays on the UUID board, no rollback');
+  assert.equal(getNetworkState().connectedPeers.length, 0, 'dead connection dropped');
+  assert.equal(state.persistable, true, 'local board remains editable/persistable');
+  state.elements = { LOCAL: note('LOCAL', 1, { text: 'offline edit' }) };
+  persist();
+  assert.equal(JSON.parse(localStorage.getItem('wb-elements-v2:offline-room')).LOCAL.text, 'offline edit');
+  assert.equal(JSON.parse(localStorage.getItem('wb-elements-v2:own-recover')).OWN.text, 'recover me',
+    'own board snapshot untouched');
   state.elements = {};
 });
 
-test('first visit migrates content from :default key on Peer open', () => {
+test('first visit migrates legacy :default snapshot onto the own UUID key', () => {
   localStorage.clear();
   resetState();
-  state.persistable = true;
-  setPersistKey('wb-elements-v2:default');
-  state.elements = { D: note('D', 1, { text: 'drawn early' }) };
-
-  bootNetwork('fresh-peer-id');
+  shim.window.location.hash = '';
+  localStorage.setItem('wb-elements-v2:default', JSON.stringify({ D: note('D', 1, { text: 'drawn early' }) }));
+  localStorage.setItem('wb-peer-id', 'fresh-peer-id');
+  initNetwork();
 
   const moved = JSON.parse(localStorage.getItem('wb-elements-v2:fresh-peer-id'));
-  assert.ok(moved && moved.D, 'elements persisted under real peer id key');
+  assert.ok(moved && moved.D, 'elements migrated under the own UUID key');
   assert.equal(moved.D.text, 'drawn early');
   assert.equal(localStorage.getItem('wb-elements-v2:default'), null, 'default key cleaned up');
   assert.equal(localStorage.getItem('wb-peer-id'), 'fresh-peer-id');

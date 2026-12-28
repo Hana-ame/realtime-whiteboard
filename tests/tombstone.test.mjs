@@ -28,7 +28,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { shim } from './setup.mjs';
 import { MockPeer } from './mock-peer.mjs';
-import { initNetwork, connectToPeer } from '../src/js/network.js';
+import { initNetwork, connectToPeer, getNetworkState } from '../src/js/network.js';
 import { state } from '../src/js/state.js';
 
 const EL_X = { id: 'X', type: 'note', text: 'hello', x: 10, y: 20, w: 170, h: 120, rev: 1 };
@@ -55,7 +55,7 @@ test('fullSync must not resurrect an element that this peer deleted', () => {
     state.elements.X && state.elements.X.text, 'hello',
     'step 1: B should have received A\'s X'
   );
-  assert.equal(shim.dom.getElementById('net-count').textContent, '同屏中: 2人');
+  assert.ok(getNetworkState().connectedPeers.includes('peer-A'), 'link open → peer counted as connected');
 
   // 2) B learns X was deleted -> handleMsg('delete') adds the tombstone and
   //    removes the element locally.

@@ -27,23 +27,23 @@
       </button>
     </div>
 
-    <div class="spacer"></div>
+    <!-- 单个地址栏：显示当前画板 UUID，输入/粘贴另一个 UUID 或链接后回车即可切换/访问 -->
+    <div class="board-bar" id="board-bar">
+      <span class="board-dot wait" id="board-status-dot" title="连接状态"></span>
+      <input id="board-address" class="board-address" spellcheck="false" autocomplete="off" autocapitalize="off" list="board-list"
+        placeholder="画板 UUID · 回车切换或访问" aria-label="画板地址 UUID" />
+      <datalist id="board-list"></datalist>
+      <button class="board-icon-btn" id="board-copy-btn" type="button" title="复制画板链接" aria-label="复制画板链接">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+      </button>
+      <button class="board-icon-btn" id="board-new-btn" type="button" title="新建本地画板（新 UUID）" aria-label="新建本地画板">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></svg>
+      </button>
+    </div>
 
     <div class="presence">
       <div class="avatars" id="avatars"></div>
       <span id="online-count">1 人在线</span>
-    </div>
-
-    <div class="net">
-      <span class="net-id" id="my-id" title="点击复制当前房间ID（发给好友即可加入同屏）">房间: 连接中…</span>
-      <button class="share-pill" id="share-link-btn" title="复制多人同屏房间链接">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
-        <span>分享</span>
-      </button>
-      <input id="remote-id" class="rid" placeholder="输入房间ID加入" />
-      <button class="tool mini" id="connect-btn">加入</button>
-      <button class="tool mini leave-btn" id="leave-btn" title="退出当前房间，返回个人画布" style="display:none;">离开</button>
-      <span id="net-count" class="net-count">单人模式</span>
     </div>
   </div>
 

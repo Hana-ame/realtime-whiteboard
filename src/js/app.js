@@ -3,7 +3,10 @@
  * @module app
  */
 
-import { state, persist, setDeps, setPersistKey, persistKey } from './state.js';
+import { state, persist, setDeps, setPersistKey } from './state.js';
+import {
+  getOwnBoardId, getHashBoardId, setHashBoardId, boardStorageKey, readBoard, migrateLegacyBoard,
+} from './boards.js';
 import { initRenderer, resize, requestRender, clearImageCache } from './renderer.js';
 import { initInteraction } from './interaction.js';
 import { initEditor } from './editor.js';
@@ -13,36 +16,20 @@ import { initToolbar, updateZoomLabel, updateDeleteBtn, fitToContent } from './t
 setDeps(broadcast, requestRender, clearImageCache, updateDeleteBtn);
 
 function bootstrapStorage() {
-  const hashRoom = (window.location.hash.replace(/^#/, '').match(/(?:room=)?([a-zA-Z0-9_-]+)/) || [])[1] || '';
-  let storedId = '';
-  try { storedId = localStorage.getItem('wb-peer-id') || ''; } catch (e) {}
-
-  const ownRoom = !hashRoom || hashRoom === storedId;
-  state.persistable = ownRoom;
-
-  if (ownRoom) {
-    setPersistKey('wb-elements-v2:' + (storedId || 'default'));
-    let raw = null;
-    try { raw = localStorage.getItem(persistKey); } catch (e) {}
-
-    let migrated = false;
-    if (!raw) {
-      try { raw = localStorage.getItem('wb-elements-v1'); } catch (e) {}
-      if (raw) {
-        try {
-          localStorage.setItem(persistKey, raw);
-          localStorage.removeItem('wb-elements-v1');
-          migrated = true;
-        } catch (e) {}
-      }
-    }
-    if (raw) {
-      try { state.elements = JSON.parse(raw) || {}; } catch (e) {}
-    }
-    if (migrated || !raw) persist();
-  } else {
-    setPersistKey('wb-elements-v2:' + hashRoom);
+  const ownId = getOwnBoardId();
+  let boardId = getHashBoardId();
+  if (!boardId) {
+    boardId = ownId;
+    setHashBoardId(ownId, true); // no-op in test shim; updates URL without history entry in browsers
   }
+  if (boardId === ownId) migrateLegacyBoard(ownId);
+
+  setPersistKey(boardStorageKey(boardId));
+  state.persistable = true;
+
+  const stored = readBoard(boardId);
+  state.elements = stored || {};
+  if (!stored) persist(); // materialize the board's local snapshot key
 }
 
 function load() {
